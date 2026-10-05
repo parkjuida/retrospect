@@ -1,0 +1,180 @@
+---
+// 같은 표를 행 기준과 열 기준으로 디스크에 놓았을 때, 쿼리 하나가 블록을 몇 개 읽는지 비교하는 시각화.
+// .mdx 노트에서 import 해서 <RowColViz /> 로 쓴다. 공통 스타일은 src/styles/viz.css.
+import VizLegend from './VizLegend.astro';
+
+const fields = ['시간', '광고 ID', '광고주', '질의', '비용', '기기'];
+---
+
+<div class="viz not-content" data-rowcol>
+	<div class="viz-row">
+		<div class="viz-group" role="group" aria-label="쿼리 종류">
+			<button type="button" data-mode="agg" aria-pressed="true">모든 줄에서 열 몇 개만</button>
+			<button type="button" data-mode="row" aria-pressed="false">한 줄 통째로</button>
+		</div>
+	</div>
+
+	<div class="viz-row" data-for="agg">
+		<div class="viz-group" role="group" aria-label="쿼리가 쓰는 열">
+			{fields.map((name, i) => <button type="button" data-col={i} aria-pressed={String([0, 2, 4].includes(i))}>{name}</button>)}
+		</div>
+	</div>
+
+	<div class="viz-row" data-for="row" style="display: none">
+		<label class="viz-field">
+			<span>꺼낼 줄</span>
+			<input type="range" data-input="row" min="1" max="8" step="1" value="3" />
+			<output data-out="row">3</output>
+		</label>
+	</div>
+
+	<div class="viz-panels">
+		<figure>
+			<figcaption>행 기준 (JSON, Avro)</figcaption>
+			<svg class="viz-canvas is-static" data-layout="row" viewBox="0 0 300 186" role="img" aria-label="행 기준 배치"></svg>
+		</figure>
+		<figure>
+			<figcaption>열 기준 (Parquet)</figcaption>
+			<svg class="viz-canvas is-static" data-layout="col" viewBox="0 0 300 186" role="img" aria-label="열 기준 배치"></svg>
+		</figure>
+	</div>
+
+	<div class="viz-stats">
+		<div class="viz-stat"><p class="label">행 기준: 읽은 블록</p><p class="value" data-stat="row-blocks">-</p></div>
+		<div class="viz-stat"><p class="label">열 기준: 읽은 블록</p><p class="value" data-stat="col-blocks">-</p></div>
+		<div class="viz-stat"><p class="label">행 기준: 읽은 값 중 필요한 값</p><p class="value" data-stat="row-useful">-</p></div>
+		<div class="viz-stat"><p class="label">열 기준: 읽은 값 중 필요한 값</p><p class="value" data-stat="col-useful">-</p></div>
+	</div>
+
+	<p class="viz-status" data-status aria-live="polite"></p>
+
+	<VizLegend
+		items={[
+			{ shape: 'square', color: 'var(--rs-path)', label: '읽은 블록에서 쿼리가 쓰는 값' },
+			{ shape: 'area', color: 'var(--rs-emphasis-low)', label: '같은 블록이라 같이 읽은 값 (낭비)' },
+			{ shape: 'square-outline', color: 'var(--rs-border)', label: '안 읽은 값' },
+		]}
+	/>
+</div>
+
+<script>
+	const ROWS = 8;
+	const COLS = 6;
+	const BLOCK = 8; // 블록 하나에 값 8개. 디스크는 블록 단위로 읽는다
+	const SHORT = ['시', 'ID', '주', '질', '비', '기']; // 칸에 쓰는 열 이름 줄임말
+
+	const CELL = 31;
+	const X0 = 48;
+	const ROW_H = 30;
+
+	// 색은 tokens.css의 역할 토큰만 쓴다
+	const COLOR = {
+		need: 'var(--rs-path)',
+		needText: 'var(--rs-path-high)',
+		waste: 'var(--rs-emphasis-low)',
+		wasteLine: 'var(--rs-emphasis)',
+		border: 'var(--rs-border)',
+		surface: 'var(--rs-surface)',
+		text: 'var(--rs-text)',
+		muted: 'var(--rs-text-muted)',
+	};
+
+	type Cell = { r: number; c: number };
+
+	function setup(root: HTMLElement) {
+		const status = root.querySelector<HTMLElement>('[data-status]')!;
+		const stat = (name: string) => root.querySelector<HTMLElement>(`[data-stat="${name}"]`)!;
+		const svgs = {
+			row: root.querySelector<SVGSVGElement>('[data-layout="row"]')!,
+			col: root.querySelector<SVGSVGElement>('[data-layout="col"]')!,
+		};
+
+		let mode: 'agg' | 'row' = 'agg';
+		const cols = new Set([0, 2, 4]);
+		let pick = 2; // 0부터 센 줄 번호
+
+		// 디스크에 놓이는 순서
+		const order = {
+			row: Array.from({ length: ROWS * COLS }, (_, i): Cell => ({ r: Math.floor(i / COLS), c: i % COLS })),
+			col: Array.from({ length: ROWS * COLS }, (_, i): Cell => ({ r: i % ROWS, c: Math.floor(i / ROWS) })),
+		};
+
+		const needed = (x: Cell) => (mode === 'agg' ? cols.has(x.c) : x.r === pick);
+
+		function drawLayout(kind: 'row' | 'col') {
+			const cells = order[kind];
+			const blocks = Math.ceil(cells.length / BLOCK);
+			let o = '';
+			let readBlocks = 0;
+			let readValues = 0;
+			let useful = 0;
+			for (let b = 0; b < blocks; b++) {
+				const part = cells.slice(b * BLOCK, (b + 1) * BLOCK);
+				const read = part.some(needed);
+				const y = 6 + b * ROW_H;
+				if (read) {
+					readBlocks++;
+					readValues += part.length;
+					useful += part.filter(needed).length;
+				}
+				o += `<text x="4" y="${y + 16}" font-size="10" style="fill:${read ? COLOR.text : COLOR.muted}">블록 ${b + 1}</text>`;
+				part.forEach((x, k) => {
+					const cx = X0 + k * CELL;
+					const need = read && needed(x);
+					const style = need ? `fill:${COLOR.need};stroke:${COLOR.need}` : read ? `fill:${COLOR.waste};stroke:${COLOR.wasteLine}` : `fill:${COLOR.surface};stroke:${COLOR.border}`;
+					o += `<rect x="${cx + 1}" y="${y}" width="${CELL - 2}" height="22" rx="2" style="${style}"/>`;
+					o += `<text x="${cx + CELL / 2}" y="${y + 15}" font-size="10" text-anchor="middle" style="fill:${need ? COLOR.needText : read ? COLOR.text : COLOR.muted}">${SHORT[x.c]}${x.r + 1}</text>`;
+				});
+				if (read) o += `<rect x="${X0 - 1}" y="${y - 2}" width="${CELL * part.length + 2}" height="26" rx="3" fill="none" style="stroke:${COLOR.need}" stroke-width="1.5"/>`;
+			}
+			svgs[kind].setAttribute('viewBox', `0 0 300 ${6 + blocks * ROW_H}`);
+			svgs[kind].innerHTML = o;
+			return { readBlocks, blocks, readValues, useful };
+		}
+
+		function draw() {
+			const r = drawLayout('row');
+			const c = drawLayout('col');
+			stat('row-blocks').textContent = `${r.readBlocks} / ${r.blocks}`;
+			stat('col-blocks').textContent = `${c.readBlocks} / ${c.blocks}`;
+			const pct = (x: { useful: number; readValues: number }) => (x.readValues ? `${Math.round((x.useful / x.readValues) * 100)}%` : '-');
+			stat('row-useful').textContent = pct(r);
+			stat('col-useful').textContent = pct(c);
+
+			if (mode === 'row') {
+				status.textContent = `${pick + 1}번째 줄은 행 기준에서는 값이 붙어 있어서 블록 ${r.readBlocks}개면 돼. 열 기준에서는 열마다 다른 블록에 있어서 ${c.readBlocks}개를 다 읽어야 해.`;
+			} else if (!cols.size) {
+				status.textContent = '쿼리가 쓰는 열을 하나 이상 골라봐.';
+			} else {
+				status.textContent = `행 기준에서는 쓰는 열의 값이 모든 블록에 흩어져 있어서 블록 ${r.readBlocks}개를 읽어. 열 기준에서는 그 열의 블록 ${c.readBlocks}개만 읽으면 돼.`;
+			}
+		}
+
+		root.querySelectorAll<HTMLButtonElement>('[data-mode]').forEach((b) =>
+			b.addEventListener('click', () => {
+				mode = b.dataset.mode as 'agg' | 'row';
+				root.querySelectorAll<HTMLButtonElement>('[data-mode]').forEach((x) => x.setAttribute('aria-pressed', String(x === b)));
+				root.querySelectorAll<HTMLElement>('[data-for]').forEach((el) => (el.style.display = el.dataset.for === mode ? '' : 'none'));
+				draw();
+			}),
+		);
+		root.querySelectorAll<HTMLButtonElement>('[data-col]').forEach((b) =>
+			b.addEventListener('click', () => {
+				const i = Number(b.dataset.col);
+				if (cols.has(i)) cols.delete(i);
+				else cols.add(i);
+				b.setAttribute('aria-pressed', String(cols.has(i)));
+				draw();
+			}),
+		);
+		root.querySelector<HTMLInputElement>('[data-input="row"]')!.addEventListener('input', (e) => {
+			pick = Number((e.target as HTMLInputElement).value) - 1;
+			root.querySelector<HTMLOutputElement>('[data-out="row"]')!.textContent = String(pick + 1);
+			draw();
+		});
+
+		draw();
+	}
+
+	document.querySelectorAll<HTMLElement>('[data-rowcol]').forEach(setup);
+</script>

@@ -1,0 +1,278 @@
+---
+// 광고주 ID 열 하나에 딕셔너리, 비트 패킹, RLE를 차례로 걸면서 Parquet이 열을 어떻게 줄여 적는지 보여주는 시각화.
+// .mdx 노트에서 import 해서 <EncodingViz /> 로 쓴다. 공통 스타일은 src/styles/viz.css.
+import VizLegend from './VizLegend.astro';
+---
+
+<div class="viz not-content" data-encoding>
+	<div class="viz-row">
+		<div class="viz-group" role="group" aria-label="열의 순서">
+			<button type="button" data-order="shuffled" aria-pressed="true">뒤섞인 열</button>
+			<button type="button" data-order="sorted" aria-pressed="false">정렬된 열</button>
+		</div>
+		<label class="viz-field">
+			<span>광고주 종류 수</span>
+			<input type="range" data-input="kinds" min="2" max="32" step="1" value="12" />
+			<output data-out="kinds">12</output>
+		</label>
+		<div class="viz-group">
+			<button type="button" data-act="new">새 데이터</button>
+		</div>
+	</div>
+
+	<svg class="viz-canvas is-static" data-map viewBox="0 0 600 320" role="img" aria-label="광고주 ID 열을 단계별로 인코딩한 결과"></svg>
+
+	<div class="viz-stats">
+		<div class="viz-stat"><p class="label">① 원래 값</p><p class="value" data-stat="plain">-</p></div>
+		<div class="viz-stat"><p class="label">② 딕셔너리</p><p class="value" data-stat="dict">-</p></div>
+		<div class="viz-stat"><p class="label" data-stat-label="packed">③ + 비트 패킹</p><p class="value" data-stat="packed">-</p></div>
+		<div class="viz-stat"><p class="label">④ + RLE 섞기</p><p class="value" data-stat="hybrid">-</p></div>
+	</div>
+
+	<p class="viz-status" data-status aria-live="polite"></p>
+
+	<VizLegend
+		items={[
+			{ shape: 'square-outline', color: 'var(--rs-border)', label: '값 하나 (원래 값이나 번호)' },
+			{ shape: 'area', color: 'var(--rs-reference-low)', label: '딕셔너리 페이지 (종류마다 한 번)' },
+			{ shape: 'square', color: 'var(--rs-path)', label: '1인 비트' },
+			{ shape: 'area', color: 'var(--rs-emphasis-low)', label: 'RLE 구간 (번호 × 반복 횟수)' },
+			{ shape: 'area', color: 'var(--rs-path-low)', label: '비트 패킹 묶음 (8개씩)' },
+		]}
+	/>
+</div>
+
+<script>
+	import { seededRandom } from '../scripts/viz';
+
+	type Token = { kind: 'rle'; value: number; count: number } | { kind: 'bits'; values: number[] };
+
+	const SAMPLE = 64; // 그림에 보여줄 값 개수 (32개씩 두 줄)
+	const PER_LINE = 32;
+	const TOTAL = 1e8; // 크기 계산 기준 줄 수
+	const SIM = 200_000; // 뒤섞인 열의 RLE 크기를 어림하려고 실제로 인코딩해보는 개수
+	const VALUE_BYTES = 40; // 광고주 ID 문자열 하나
+	const MIN_RUN = 8; // 같은 번호가 이만큼 이어지면 RLE로 적는다
+	const LABELS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef';
+
+	const W = 600;
+	const X0 = 28;
+	const CW = 17; // 칸 하나 폭 (32칸 = 544)
+	const NUM_W = 13; // 비트 패킹 묶음 안 번호 하나 폭
+
+	// 색은 tokens.css의 역할 토큰만 쓴다
+	const COLOR = {
+		cell: 'var(--rs-border)',
+		surface: 'var(--rs-surface)',
+		dict: 'var(--rs-reference-low)',
+		dictLine: 'var(--rs-reference)',
+		bit: 'var(--rs-path)',
+		rle: 'var(--rs-emphasis-low)',
+		rleLine: 'var(--rs-emphasis)',
+		bits: 'var(--rs-path-low)',
+		bitsLine: 'var(--rs-path)',
+		text: 'var(--rs-text)',
+		muted: 'var(--rs-text-muted)',
+	};
+
+	const f = (v: number) => v.toFixed(1);
+	const varintBytes = (n: number) => Math.max(1, Math.ceil(Math.log2(n + 1) / 7));
+
+	function formatBytes(b: number) {
+		if (b >= 1e9) return `${(b / 1e9).toFixed(1)}GB`;
+		if (b >= 1e6) return `${(b / 1e6).toFixed(1)}MB`;
+		if (b >= 1e3) return `${(b / 1e3).toFixed(1)}KB`;
+		return `${Math.round(b)}B`;
+	}
+
+	/** RLE와 비트 패킹을 섞어 적는다. 실제 구현(RLE/bit-packing hybrid)을 단순하게 흉내 냈다. */
+	function hybrid(seq: number[]): Token[] {
+		const tokens: Token[] = [];
+		let pending: number[] = [];
+		const flush = () => {
+			for (let i = 0; i < pending.length; i += 8) tokens.push({ kind: 'bits', values: pending.slice(i, i + 8) });
+			pending = [];
+		};
+		for (let i = 0; i < seq.length; ) {
+			let j = i;
+			while (j < seq.length && seq[j] === seq[i]) j++;
+			if (j - i >= MIN_RUN) {
+				flush();
+				tokens.push({ kind: 'rle', value: seq[i], count: j - i });
+			} else pending.push(...seq.slice(i, j));
+			i = j;
+		}
+		flush();
+		return tokens;
+	}
+
+	/** 바이트 수: RLE 구간은 (머리 + 번호), 이어진 비트 패킹 묶음들은 (머리 + 묶음마다 8×b비트) */
+	function hybridBytes(tokens: Token[], b: number) {
+		let bytes = 0;
+		let groups = 0;
+		const close = () => {
+			if (groups) bytes += varintBytes((groups << 1) | 1) + groups * b;
+			groups = 0;
+		};
+		for (const t of tokens) {
+			if (t.kind === 'rle') {
+				close();
+				bytes += varintBytes(t.count * 2) + Math.ceil(b / 8);
+			} else groups++;
+		}
+		close();
+		return bytes;
+	}
+
+	function setup(root: HTMLElement) {
+		const svg = root.querySelector<SVGSVGElement>('[data-map]')!;
+		const status = root.querySelector<HTMLElement>('[data-status]')!;
+		const stat = (name: string) => root.querySelector<HTMLElement>(`[data-stat="${name}"]`)!;
+
+		let seed = 3;
+		let kinds = 12;
+		let sorted = false;
+
+		/** 광고주마다 등장 확률. 몇몇 광고주에 몰리게 한다 */
+		const weights = () => {
+			const r = seededRandom(seed * 31 + kinds);
+			const w = Array.from({ length: kinds }, (_, i) => (0.5 + r()) / (i + 1) ** 0.7);
+			const s = w.reduce((a, b) => a + b, 0);
+			return w.map((v) => v / s);
+		};
+
+		function sample(p: number[], n: number, r: () => number) {
+			const out: number[] = [];
+			for (let i = 0; i < n; i++) {
+				let x = r();
+				let a = 0;
+				while (a < p.length - 1 && x > p[a]) x -= p[a++];
+				out.push(a);
+			}
+			return sorted ? out.sort((a, b) => a - b) : out;
+		}
+
+		function draw() {
+			const p = weights();
+			const bits = Math.max(1, Math.ceil(Math.log2(kinds)));
+			const values = sample(p, SAMPLE, seededRandom(seed));
+
+			// 딕셔너리 번호는 처음 나온 순서대로 붙인다
+			const dict: number[] = [];
+			const index = new Map<number, number>();
+			for (const v of values) if (!index.has(v)) index.set(v, dict.push(v) - 1);
+			const codes = values.map((v) => index.get(v)!);
+			const tokens = hybrid(codes);
+
+			let o = '';
+			let y = 4;
+			const title = (s: string) => {
+				o += `<text x="${X0}" y="${f(y + 11)}" font-size="11" font-weight="600" style="fill:${COLOR.text}">${s}</text>`;
+				y += 18;
+			};
+			const cell = (x: number, yy: number, w: number, h: number, s: string, style: string) => {
+				o += `<rect x="${f(x)}" y="${f(yy)}" width="${f(w)}" height="${h}" rx="2" style="${style}"/>`;
+				o += `<text x="${f(x + w / 2)}" y="${f(yy + h / 2 + 3.5)}" font-size="10" text-anchor="middle" style="fill:${COLOR.text}">${s}</text>`;
+			};
+			const plainCell = `fill:${COLOR.surface};stroke:${COLOR.cell}`;
+			const lines = (draw1: (i: number, x: number, yy: number) => void, h: number) => {
+				for (let line = 0; line < SAMPLE / PER_LINE; line++) {
+					for (let k = 0; k < PER_LINE; k++) draw1(line * PER_LINE + k, X0 + k * CW, y);
+					y += h + 3;
+				}
+			};
+
+			title(`① 원래 값: 광고주 ID 문자열을 그대로, 값마다 ${VALUE_BYTES}바이트`);
+			lines((i, x, yy) => cell(x + 1, yy, CW - 2, 18, LABELS[values[i]], plainCell), 18);
+			y += 8;
+
+			title('② 딕셔너리: 종류마다 번호를 붙여 따로 적고, 열에는 번호만');
+			dict.forEach((v, k) => {
+				const x = X0 + k * CW + 1;
+				o += `<rect x="${f(x)}" y="${f(y)}" width="${CW - 2}" height="26" rx="2" style="fill:${COLOR.dict};stroke:${COLOR.dictLine}"/>`;
+				o += `<text x="${f(x + (CW - 2) / 2)}" y="${f(y + 10)}" font-size="8" text-anchor="middle" style="fill:${COLOR.muted}">${k}</text>`;
+				o += `<text x="${f(x + (CW - 2) / 2)}" y="${f(y + 21)}" font-size="10" text-anchor="middle" style="fill:${COLOR.text}">${LABELS[v]}</text>`;
+			});
+			y += 32;
+			lines((i, x, yy) => cell(x + 1, yy, CW - 2, 18, String(codes[i]), plainCell), 18);
+			y += 8;
+
+			title(`③ 비트 패킹: 번호를 ${bits}비트씩 빈틈없이 이어 붙이기`);
+			const bw = (CW - 2) / bits;
+			lines((i, x, yy) => {
+				o += `<rect x="${f(x + 1)}" y="${f(yy)}" width="${f(CW - 2)}" height="12" rx="1" style="${plainCell}"/>`;
+				for (let b = 0; b < bits; b++) {
+					if ((codes[i] >> (bits - 1 - b)) & 1) o += `<rect x="${f(x + 1 + b * bw + 0.5)}" y="${f(yy + 1.5)}" width="${f(Math.max(bw - 1, 1))}" height="9" style="fill:${COLOR.bit}"/>`;
+				}
+			}, 12);
+			y += 8;
+
+			title(`④ RLE 섞기: 같은 번호가 ${MIN_RUN}번 이상 이어지면 (번호 × 횟수)로`);
+			let x = X0;
+			const TH = 20;
+			for (const t of tokens) {
+				const w = t.kind === 'rle' ? 52 : t.values.length * NUM_W + 8;
+				if (x + w > X0 + PER_LINE * CW) {
+					x = X0;
+					y += TH + 4;
+				}
+				const style = t.kind === 'rle' ? `fill:${COLOR.rle};stroke:${COLOR.rleLine}` : `fill:${COLOR.bits};stroke:${COLOR.bitsLine}`;
+				if (t.kind === 'rle') cell(x, y, w, TH, `${t.value} × ${t.count}`, style);
+				else {
+					o += `<rect x="${f(x)}" y="${f(y)}" width="${f(w)}" height="${TH}" rx="2" style="${style}"/>`;
+					t.values.forEach((v, k) => {
+						o += `<text x="${f(x + 4 + (k + 0.5) * NUM_W)}" y="${f(y + TH / 2 + 3.5)}" font-size="10" text-anchor="middle" style="fill:${COLOR.text}">${v}</text>`;
+					});
+				}
+				x += w + 4;
+			}
+			y += TH + 6;
+
+			svg.setAttribute('viewBox', `0 0 ${W} ${f(y)}`);
+			svg.innerHTML = o;
+
+			// 1억 줄로 늘렸을 때 크기. 딕셔너리 페이지(종류 × 40바이트)도 더한다
+			const dictBytes = kinds * VALUE_BYTES;
+			let hybridTotal: number;
+			if (sorted) {
+				// 정렬하면 광고주마다 구간이 딱 하나
+				hybridTotal = p.reduce((s, q) => s + varintBytes(Math.round(q * TOTAL) * 2) + Math.ceil(bits / 8), 0);
+			} else {
+				const sim = sample(p, SIM, seededRandom(seed + 1000));
+				hybridTotal = (hybridBytes(hybrid(sim), bits) * TOTAL) / SIM;
+			}
+			stat('plain').textContent = formatBytes(TOTAL * VALUE_BYTES);
+			stat('dict').textContent = formatBytes(TOTAL * 4 + dictBytes);
+			root.querySelector<HTMLElement>('[data-stat-label="packed"]')!.textContent = `③ + 비트 패킹 (${bits}비트)`;
+			stat('packed').textContent = formatBytes((TOTAL * bits) / 8 + dictBytes);
+			stat('hybrid').textContent = formatBytes(hybridTotal + dictBytes);
+
+			const rle = tokens.filter((t) => t.kind === 'rle').length;
+			const groups = tokens.length - rle;
+			status.textContent = `크기는 1억 줄, 광고주 ${kinds}종류일 때 기준이고 ②~④에는 딕셔너리 페이지가 포함돼 있어. ` + (sorted
+				? `정렬했더니 같은 번호가 길게 이어져서 RLE 구간 ${rle}개${groups ? `와 비트 패킹 묶음 ${groups}개` : ''}로 적혔어. 1억 줄이면 광고주마다 구간이 하나라 ④는 사실상 딕셔너리 크기만 남아.`
+				: `뒤섞인 열이라 ${MIN_RUN}번 이상 이어지는 번호가 드물어. 대부분 비트 패킹 묶음(${groups}개)으로 적혀서 ④가 ③과 거의 같아. 줄인 건 대부분 ②와 ③이야.`);
+		}
+
+		root.querySelectorAll<HTMLButtonElement>('[data-order]').forEach((b) =>
+			b.addEventListener('click', () => {
+				sorted = b.dataset.order === 'sorted';
+				root.querySelectorAll<HTMLButtonElement>('[data-order]').forEach((x) => x.setAttribute('aria-pressed', String(x === b)));
+				draw();
+			}),
+		);
+		root.querySelector<HTMLInputElement>('[data-input="kinds"]')!.addEventListener('input', (e) => {
+			kinds = Number((e.target as HTMLInputElement).value);
+			root.querySelector<HTMLOutputElement>('[data-out="kinds"]')!.textContent = String(kinds);
+			draw();
+		});
+		root.querySelector<HTMLButtonElement>('[data-act="new"]')!.addEventListener('click', () => {
+			seed += 1;
+			draw();
+		});
+
+		draw();
+	}
+
+	document.querySelectorAll<HTMLElement>('[data-encoding]').forEach(setup);
+</script>

@@ -1,0 +1,305 @@
+---
+// v1 스키마로 쓴 Avro 바이트를 v2 스키마만으로 읽을 때와, 쓴 쪽 스키마(v1)와 읽는 쪽 스키마(v2)를 맞춰 읽을 때를 바이트 단위로 비교하는 시각화.
+// .mdx 노트에서 import 해서 <AvroDecodeViz /> 로 쓴다. 공통 스타일은 src/styles/viz.css.
+import VizLegend from './VizLegend.astro';
+---
+
+<div class="viz not-content" data-avro>
+	<div class="viz-row">
+		<div class="viz-group" role="group" aria-label="읽는 방법">
+			<button type="button" data-mode="reader" aria-pressed="true">v2 스키마만으로 읽기</button>
+			<button type="button" data-mode="resolve" aria-pressed="false">v1(쓴 쪽) + v2(읽는 쪽)로 읽기</button>
+		</div>
+		<div class="viz-group" role="group" aria-label="첫 레코드의 비용">
+			<button type="button" data-cost="300" aria-pressed="true">첫 레코드 비용 300</button>
+			<button type="button" data-cost="3" aria-pressed="false">첫 레코드 비용 3</button>
+		</div>
+	</div>
+
+	<div class="viz-row">
+		<div class="viz-group" role="group" aria-label="단계 이동">
+			<button type="button" data-act="prev">이전</button>
+			<button type="button" data-act="next">다음</button>
+			<button type="button" data-act="reset">처음부터</button>
+			<button type="button" data-act="end">끝까지</button>
+		</div>
+	</div>
+
+	<svg class="viz-canvas is-static" data-map viewBox="0 0 600 260" role="img" aria-label="Avro 레코드 바이트와 해독 과정"></svg>
+
+	<p class="viz-status" data-status aria-live="polite"></p>
+
+	<VizLegend
+		items={[
+			{ shape: 'area', color: 'var(--rs-path-low)', label: '이미 읽은 바이트' },
+			{ shape: 'area', color: 'var(--rs-emphasis-low)', label: '지금 읽는 바이트' },
+			{ shape: 'square-outline', color: 'var(--rs-border)', label: '아직 안 읽은 바이트' },
+			{ shape: 'dashed-square', color: 'var(--rs-reference)', label: '읽으려 했지만 없는 바이트 (모자란 개수)' },
+		]}
+	/>
+</div>
+
+<script>
+	type Field = { name: string; type: 'string' | 'long' };
+	type Step = { record: number; field?: Field; start: number; end: number; value?: string | number; text: string; error?: boolean; resolve?: boolean };
+
+	const V1: Field[] = [
+		{ name: '광고ID', type: 'string' },
+		{ name: '비용', type: 'long' },
+	];
+	const V2: Field[] = [
+		{ name: '광고ID', type: 'string' },
+		{ name: '광고주ID', type: 'string' },
+		{ name: '비용', type: 'long' },
+	];
+	const DEFAULT = 'unknown'; // v2 스키마에 적어둔 광고주ID 기본값
+
+	const W = 600;
+	const X0 = 20;
+	const BOX = 44;
+	const BYTES_Y = 26;
+
+	// 색은 tokens.css의 역할 토큰만 쓴다
+	const COLOR = {
+		done: 'var(--rs-path-low)',
+		doneLine: 'var(--rs-path)',
+		now: 'var(--rs-emphasis-low)',
+		nowLine: 'var(--rs-emphasis)',
+		missing: 'var(--rs-reference)',
+		border: 'var(--rs-border)',
+		surface: 'var(--rs-surface)',
+		text: 'var(--rs-text)',
+		strong: 'var(--rs-text-strong)',
+		muted: 'var(--rs-text-muted)',
+	};
+
+	const hex = (bytes: number[]) => bytes.map((b) => b.toString(16).toUpperCase().padStart(2, '0')).join(' ');
+	const char = (b: number) => (b < 32 ? String.fromCharCode(0x2400 + b) : b < 127 ? String.fromCharCode(b) : '·');
+	const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;');
+
+	/** long은 zigzag(양수 n → 2n) 후 7비트씩 가변 길이로 적는다 */
+	function varint(n: number) {
+		let z = n >= 0 ? n * 2 : -n * 2 - 1;
+		const out: number[] = [];
+		do {
+			let b = z & 0x7f;
+			z = Math.floor(z / 128);
+			if (z) b |= 0x80;
+			out.push(b);
+		} while (z);
+		return out;
+	}
+	const encodeString = (s: string) => [...varint(s.length), ...[...s].map((c) => c.charCodeAt(0))];
+
+	function encode(cost: number) {
+		const records = [
+			{ 광고ID: 'ad1', 비용: cost },
+			{ 광고ID: 'ad2', 비용: 150 },
+		];
+		const bytes: number[] = [];
+		const bounds: number[] = [];
+		for (const r of records) {
+			bytes.push(...encodeString(r.광고ID), ...varint(r.비용));
+			bounds.push(bytes.length);
+		}
+		return { bytes, bounds };
+	}
+
+	/** 스키마 하나로 바이트를 차례로 읽는다. 오류가 나면 거기서 멈춘다 */
+	function decode(bytes: number[], schema: Field[], resolve: boolean): Step[] {
+		const steps: Step[] = [];
+		let pos = 0;
+		const readLong = () => {
+			let n = 0;
+			let shift = 1;
+			const start = pos;
+			while (pos < bytes.length) {
+				const b = bytes[pos++];
+				n += (b & 0x7f) * shift;
+				shift *= 128;
+				if (!(b & 0x80)) return { value: n % 2 ? -(n + 1) / 2 : n / 2, raw: bytes.slice(start, pos) };
+			}
+			return null;
+		};
+		for (let record = 0; pos < bytes.length; record++) {
+			for (const field of schema) {
+				const start = pos;
+				const head = readLong();
+				if (!head) {
+					steps.push({ record, field, start, end: pos, text: `${field.name} (${field.type}): 읽을 바이트가 없어 → 오류`, error: true });
+					return steps;
+				}
+				if (field.type === 'long') {
+					steps.push({ record, field, start, end: pos, value: head.value, text: `${field.name} (long): ${hex(head.raw)} → ${head.value}` });
+					continue;
+				}
+				const len = head.value;
+				const left = bytes.length - pos;
+				if (len < 0 || len > left) {
+					steps.push({
+						record,
+						field,
+						start,
+						end: bytes.length,
+						text: `${field.name} (string): 길이 ${hex(head.raw)} → ${len}바이트. 그런데 남은 바이트는 ${left}개 → 오류`,
+						error: true,
+						value: len - left,
+					});
+					return steps;
+				}
+				const content = bytes.slice(pos, pos + len);
+				pos += len;
+				const s = content.map(char).join('');
+				steps.push({ record, field, start, end: pos, value: s, text: `${field.name} (string): 길이 ${hex(head.raw)} → ${len}, 내용 ${hex(content)} → "${s}"` });
+			}
+			if (resolve) {
+				steps.push({ record, start: pos, end: pos, resolve: true, text: `이름으로 맞추기: 광고ID와 비용은 그대로, 광고주ID는 v1에 없어서 v2의 기본값 "${DEFAULT}"` });
+			}
+		}
+		return steps;
+	}
+
+	function setup(root: HTMLElement) {
+		const svg = root.querySelector<SVGSVGElement>('[data-map]')!;
+		const status = root.querySelector<HTMLElement>('[data-status]')!;
+
+		let resolveMode = false;
+		let cost = 300;
+		let at = -1; // 보여줄 마지막 단계. -1이면 아직 안 읽음
+		let data = encode(cost);
+		let steps: Step[] = [];
+
+		const rebuild = () => {
+			data = encode(cost);
+			steps = decode(data.bytes, resolveMode ? V1 : V2, resolveMode);
+			at = -1;
+		};
+
+		function draw() {
+			const { bytes, bounds } = data;
+			const shown = steps.slice(0, at + 1);
+			const current = shown[shown.length - 1];
+			let o = '';
+
+			// 레코드 경계와 이름
+			let from = 0;
+			bounds.forEach((end, r) => {
+				o += `<text x="${X0 + ((from + end) / 2) * BOX}" y="16" font-size="11" text-anchor="middle" style="fill:${COLOR.muted}">레코드 ${r + 1} (v1로 씀)</text>`;
+				if (r > 0) o += `<line x1="${X0 + from * BOX - 2}" y1="6" x2="${X0 + from * BOX - 2}" y2="${BYTES_Y + 40}" style="stroke:${COLOR.border}" stroke-dasharray="3 3"/>`;
+				from = end;
+			});
+
+			// 바이트 상자
+			bytes.forEach((b, i) => {
+				const isNow = current && !current.resolve && i >= current.start && i < current.end;
+				const isDone = shown.some((s) => i >= s.start && i < s.end);
+				const style = isNow ? `fill:${COLOR.now};stroke:${COLOR.nowLine}` : isDone ? `fill:${COLOR.done};stroke:${COLOR.doneLine}` : `fill:${COLOR.surface};stroke:${COLOR.border}`;
+				const x = X0 + i * BOX;
+				o += `<rect x="${x + 2}" y="${BYTES_Y}" width="${BOX - 4}" height="36" rx="3" style="${style}"/>`;
+				o += `<text x="${x + BOX / 2}" y="${BYTES_Y + 16}" font-size="12" font-family="var(--sl-font-mono)" text-anchor="middle" style="fill:${COLOR.text}">${hex([b])}</text>`;
+				o += `<text x="${x + BOX / 2}" y="${BYTES_Y + 30}" font-size="10" text-anchor="middle" style="fill:${COLOR.muted}">${esc(char(b))}</text>`;
+			});
+
+			// 모자란 바이트
+			if (current?.error && typeof current.value === 'number' && current.value > 0) {
+				const x = X0 + bytes.length * BOX;
+				o += `<rect x="${x + 2}" y="${BYTES_Y}" width="${BOX - 4}" height="36" rx="3" fill="none" style="stroke:${COLOR.missing}" stroke-dasharray="4 3"/>`;
+				o += `<text x="${x + BOX / 2}" y="${BYTES_Y + 22}" font-size="10" text-anchor="middle" style="fill:${COLOR.missing}">+${current.value}</text>`;
+			}
+
+			// 각 단계가 읽은 범위 아래 괄호와 필드 이름
+			const BR_Y = BYTES_Y + 46;
+			for (const s of shown) {
+				if (s.resolve || !s.field) continue;
+				const x1 = X0 + s.start * BOX + 4;
+				const x2 = X0 + Math.max(s.end, s.start + 1) * BOX - 4;
+				const line = s === current ? COLOR.nowLine : COLOR.doneLine;
+				o += `<path d="M${x1} ${BR_Y}v5H${x2}v-5" fill="none" style="stroke:${line}" stroke-width="1.5"/>`;
+				o += `<text x="${(x1 + x2) / 2}" y="${BR_Y + 18}" font-size="10" text-anchor="middle" style="fill:${line}">${s.field.name}</text>`;
+			}
+
+			// 해독 기록
+			let y = BR_Y + 42;
+			o += `<text x="${X0}" y="${y}" font-size="11" font-weight="600" style="fill:${COLOR.text}">${resolveMode ? '쓴 쪽 스키마 v1으로 읽은 기록' : '읽는 쪽 스키마 v2로 읽은 기록'}</text>`;
+			y += 18;
+			if (!shown.length) {
+				o += `<text x="${X0}" y="${y}" font-size="11" style="fill:${COLOR.muted}">아직 안 읽었어</text>`;
+				y += 18;
+			}
+			shown.forEach((s, i) => {
+				const weight = s === current ? ' font-weight="600"' : '';
+				o += `<text x="${X0}" y="${y}" font-size="11"${weight} style="fill:${s === current ? COLOR.strong : COLOR.text}">${i + 1}. 레코드 ${s.record + 1} · ${esc(s.text)}</text>`;
+				y += 18;
+			});
+
+			// 지금까지 만든 레코드 (v2 모양)
+			y += 8;
+			o += `<text x="${X0}" y="${y}" font-size="11" font-weight="600" style="fill:${COLOR.text}">v2 코드가 받는 레코드</text>`;
+			y += 18;
+			const records = new Map<number, Record<string, string>>();
+			for (const s of shown) {
+				const r = records.get(s.record) ?? {};
+				if (s.resolve) r['광고주ID'] = `"${DEFAULT}"`;
+				else if (s.field && !s.error) r[s.field.name] = typeof s.value === 'string' ? `"${s.value}"` : String(s.value);
+				else if (s.field) r[s.field.name] = '오류';
+				records.set(s.record, r);
+			}
+			if (!records.size) {
+				o += `<text x="${X0}" y="${y}" font-size="11" style="fill:${COLOR.muted}">아직 없어</text>`;
+				y += 18;
+			}
+			for (const [rec, r] of records) {
+				const line = V2.map((fd) => `${fd.name} ${r[fd.name] ?? '…'}`).join(', ');
+				o += `<text x="${X0}" y="${y}" font-size="11" style="fill:${COLOR.text}">레코드 ${rec + 1} → ${esc(line)}</text>`;
+				y += 18;
+			}
+
+			svg.setAttribute('viewBox', `0 0 ${W} ${y}`);
+			svg.innerHTML = o;
+
+			const last = at === steps.length - 1;
+			if (!current) status.textContent = '"다음"을 눌러 한 단계씩 읽어봐. 바이트에는 필드 이름도 번호도 없고 값만 있어.';
+			else if (!last) status.textContent = current.text;
+			else if (resolveMode) status.textContent = '쓴 쪽 스키마로 바이트를 정확히 해독하고, 읽는 쪽 스키마와 필드 이름으로 맞췄어. 없는 필드는 기본값으로 채워져.';
+			else if (current.error && cost === 3)
+				status.textContent = '레코드 1은 오류 없이 끝났지만 광고주ID와 비용이 엉뚱한 값이야 (진짜 비용은 3). 어긋난 채로 레코드 2까지 가서야 오류가 났어.';
+			else status.textContent = '비용 자리의 바이트를 문자열 길이로 읽어서 어긋났어. 표시가 없으니 어디서 틀렸는지도 모른 채 파일 끝을 넘어가 오류가 났어.';
+		}
+
+		const go = (next: number) => {
+			at = Math.max(-1, Math.min(steps.length - 1, next));
+			draw();
+		};
+
+		const pressGroup = (attr: string, b: HTMLButtonElement) =>
+			root.querySelectorAll<HTMLButtonElement>(`[${attr}]`).forEach((x) => x.setAttribute('aria-pressed', String(x === b)));
+		root.querySelectorAll<HTMLButtonElement>('[data-mode]').forEach((b) =>
+			b.addEventListener('click', () => {
+				resolveMode = b.dataset.mode === 'resolve';
+				pressGroup('data-mode', b);
+				rebuild();
+				draw();
+			}),
+		);
+		root.querySelectorAll<HTMLButtonElement>('[data-cost]').forEach((b) =>
+			b.addEventListener('click', () => {
+				cost = Number(b.dataset.cost);
+				pressGroup('data-cost', b);
+				rebuild();
+				draw();
+			}),
+		);
+		const actions: Record<string, () => void> = {
+			prev: () => go(at - 1),
+			next: () => go(at + 1),
+			reset: () => go(-1),
+			end: () => go(steps.length - 1),
+		};
+		root.querySelectorAll<HTMLButtonElement>('[data-act]').forEach((b) => b.addEventListener('click', actions[b.dataset.act!]));
+
+		rebuild();
+		draw();
+	}
+
+	document.querySelectorAll<HTMLElement>('[data-avro]').forEach(setup);
+</script>

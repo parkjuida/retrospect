@@ -1,0 +1,296 @@
+---
+// 같은 광고 로그를 어떤 순서로 써뒀는지에 따라, 쿼리 하나가 Parquet 파일에서 어떤 row group을 건너뛰고 어떤 열 조각만 읽는지 보여주는 시각화.
+// .mdx 노트에서 import 해서 <RowGroupViz /> 로 쓴다. 공통 스타일은 src/styles/viz.css.
+import VizLegend from './VizLegend.astro';
+---
+
+<div class="viz not-content" data-rowgroup>
+	<div class="viz-row">
+		<div class="viz-group" role="group" aria-label="쓰기 전 정렬">
+			<button type="button" data-order="shuffled" aria-pressed="true">뒤섞임</button>
+			<button type="button" data-order="time" aria-pressed="false">시간순</button>
+			<button type="button" data-order="adv" aria-pressed="false">광고주순</button>
+			<button type="button" data-order="zorder" aria-pressed="false">Z-order (시간 + 광고주)</button>
+			<button type="button" data-order="partition" aria-pressed="false">날짜 파티션 + 광고주순</button>
+		</div>
+	</div>
+
+	<div class="viz-row">
+		<label class="viz-field">
+			<span>쿼리</span>
+			<select data-input="query">
+				<option value="both">어제 광고주 A의 비용 합계</option>
+				<option value="adv">광고주 A의 전체 비용 합계</option>
+				<option value="time">어제 전체 비용 합계</option>
+			</select>
+		</label>
+		<label class="viz-field">
+			<span>row group 수</span>
+			<input type="range" data-input="count" min="6" max="24" step="1" value="12" />
+			<output data-out="count">12</output>
+		</label>
+		<div class="viz-group">
+			<button type="button" data-act="new">새 데이터</button>
+		</div>
+	</div>
+
+	<svg class="viz-canvas is-static" data-map viewBox="0 0 600 260" role="img" aria-label="row group별 통계와 읽은 열 조각"></svg>
+
+	<div class="viz-stats">
+		<div class="viz-stat"><p class="label">읽은 row group</p><p class="value" data-stat="groups">-</p></div>
+		<div class="viz-stat"><p class="label">읽은 데이터 (전부 읽기 대비)</p><p class="value" data-stat="bytes">-</p></div>
+		<div class="viz-stat"><p class="label">읽은 행 중 조건에 맞는 행</p><p class="value" data-stat="useful">-</p></div>
+	</div>
+
+	<p class="viz-status" data-status aria-live="polite"></p>
+
+	<VizLegend
+		items={[
+			{ shape: 'area', color: 'var(--rs-emphasis-low)', label: '쿼리 조건 (어제, 광고주 A)' },
+			{ shape: 'line', color: 'var(--rs-path)', label: 'min~max 범위가 조건에 걸림 (읽어야 함)' },
+			{ shape: 'line', color: 'var(--rs-neutral)', label: '범위가 조건 밖 (통계로 건너뜀)' },
+			{ shape: 'line', color: 'var(--rs-border)', label: '이 쿼리에서 안 쓰는 통계' },
+			{ shape: 'square', color: 'var(--rs-path)', label: '읽은 열 조각' },
+			{ shape: 'square-outline', color: 'var(--rs-border)', label: '안 읽은 열 조각' },
+			{ shape: 'area', color: 'var(--rs-neutral-low)', label: '파티션 경로만 보고 건너뛴 파일' },
+		]}
+	/>
+</div>
+
+<script>
+	import { seededRandom } from '../scripts/viz';
+
+	type Order = 'shuffled' | 'time' | 'adv' | 'zorder' | 'partition';
+	type Query = 'both' | 'adv' | 'time';
+	type Row = { t: number; a: number }; // t: 0~7 (일 단위 시각), a: 광고주 번호
+	type Group = { rows: Row[]; day?: number; tMin: number; tMax: number; aMin: number; aMax: number };
+
+	const N = 4200; // 로그 줄 수
+	const DAYS = 7;
+	const ADS = 20; // 광고주 A~T
+	const TARGET_DAY = 6; // 어제
+	const TARGET_AD = 0; // 광고주 A
+	const LETTERS = 'ABCDEFGHIJKLMNOPQRST';
+	const dayLabel = (d: number) => (d === TARGET_DAY ? '어제' : `D-${DAYS - d}`);
+
+	const W = 600;
+	const TOP = 30;
+	const ROW_H = 16;
+	const FILE_GAP = 6;
+	const T_X = 56; // 시간 축 시작
+	const T_W = 126; // 하루 18
+	const A_X = 196; // 광고주 축 시작
+	const A_W = 140; // 광고주 하나 7
+	const tx = (t: number) => T_X + (t / DAYS) * T_W;
+	const ax = (a: number) => A_X + (a / ADS) * A_W;
+
+	// 열 조각. bytes는 한 줄당 대략적인 크기 (압축 후를 흉내 낸 값)
+	const COLS = [
+		{ key: 'time', label: '시간', w: 32, bytes: 8 },
+		{ key: 'adv', label: '광고주', w: 36, bytes: 4 },
+		{ key: 'cost', label: '비용', w: 32, bytes: 4 },
+		{ key: 'ad', label: '광고 ID', w: 36, bytes: 8 },
+		{ key: 'rest', label: '나머지 46열', w: 96, bytes: 276 },
+	] as const;
+	const C_X = 350;
+	const ROW_BYTES = COLS.reduce((s, c) => s + c.bytes, 0);
+
+	// 색은 tokens.css의 역할 토큰만 쓴다
+	const COLOR = {
+		target: 'var(--rs-emphasis-low)',
+		hit: 'var(--rs-path)',
+		miss: 'var(--rs-neutral)',
+		unused: 'var(--rs-border)',
+		read: 'var(--rs-path)',
+		border: 'var(--rs-border)',
+		surface: 'var(--rs-surface)',
+		pruned: 'var(--rs-neutral-low)',
+		text: 'var(--rs-text-muted)',
+	};
+
+	const NOTE: Record<Order, string> = {
+		shuffled: '뒤섞여 있어서 row group마다 시간은 거의 7일 전체, 광고주는 거의 A~T 전체야. 통계로는 못 건너뛰고 열 골라 읽기 효과만 남아.',
+		time: '시간 범위가 촘촘해서 "어제" 조건으로는 잘 건너뛰어. 대신 광고주 범위는 매번 A~T라서 "광고주 A"만으로는 못 건너뛰어.',
+		adv: '광고주 범위가 촘촘해서 "광고주 A" 조건으로는 잘 건너뛰어. 대신 시간 범위는 매번 7일 전체야.',
+		zorder: '두 열의 순서를 섞어 정렬해서 두 범위가 모두 적당히 좁아. 한 열로만 정렬한 것보다는 그 열에서 덜 촘촘해.',
+		partition: '날짜마다 파일(디렉터리)을 따로 둬서, 날짜 조건이 있으면 다른 날 파일은 푸터도 안 열고 경로만 보고 건너뛰어. 파일 안은 광고주순이야.',
+	};
+
+	const f = (v: number) => v.toFixed(1);
+
+	/** 시간 5비트와 광고주 5비트를 번갈아 섞은 값 */
+	function zValue(r: Row) {
+		const tq = Math.min(31, Math.floor((r.t / DAYS) * 32));
+		const aq = Math.floor((r.a * 32) / ADS);
+		let z = 0;
+		for (let b = 4; b >= 0; b--) z = (z << 2) | (((tq >> b) & 1) << 1) | ((aq >> b) & 1);
+		return z;
+	}
+
+	function setup(root: HTMLElement) {
+		const svg = root.querySelector<SVGSVGElement>('[data-map]')!;
+		const status = root.querySelector<HTMLElement>('[data-status]')!;
+		const stat = (name: string) => root.querySelector<HTMLElement>(`[data-stat="${name}"]`)!;
+
+		let seed = 7;
+		let order: Order = 'shuffled';
+		let query: Query = 'both';
+		let count = 12;
+		let rows: Row[] = [];
+
+		function makeData() {
+			const r = seededRandom(seed);
+			const weights = Array.from({ length: ADS }, () => 0.3 + r());
+			const total = weights.reduce((a, b) => a + b, 0);
+			rows = Array.from({ length: N }, () => {
+				let x = r() * total;
+				let a = 0;
+				while (a < ADS - 1 && x > weights[a]) x -= weights[a++];
+				return { t: r() * DAYS, a };
+			});
+		}
+
+		function arrange(): Group[] {
+			const size = Math.ceil(N / count);
+			const byAd = (list: Row[]) => [...list].sort((p, q) => p.a - q.a || p.t - q.t);
+			const chunk = (list: Row[], day?: number) => {
+				const out: Group[] = [];
+				for (let i = 0; i < list.length; i += size) {
+					const part = list.slice(i, i + size);
+					out.push({
+						rows: part,
+						day,
+						tMin: Math.min(...part.map((p) => p.t)),
+						tMax: Math.max(...part.map((p) => p.t)),
+						aMin: Math.min(...part.map((p) => p.a)),
+						aMax: Math.max(...part.map((p) => p.a)),
+					});
+				}
+				return out;
+			};
+			if (order === 'partition') return Array.from({ length: DAYS }, (_, d) => chunk(byAd(rows.filter((p) => Math.floor(p.t) === d)), d)).flat();
+			if (order === 'time') return chunk([...rows].sort((p, q) => p.t - q.t));
+			if (order === 'adv') return chunk(byAd(rows));
+			if (order === 'zorder') return chunk([...rows].sort((p, q) => zValue(p) - zValue(q) || p.t - q.t));
+			return chunk(rows); // 들어온 순서 그대로
+		}
+
+		function draw() {
+			const groups = arrange();
+			const partition = order === 'partition';
+			const usesTime = query !== 'adv';
+			const usesAd = query !== 'time';
+			const timeByStats = usesTime && !partition; // 파티션이면 날짜는 경로로 거른다
+			const needed = new Set(['cost', ...(timeByStats ? ['time'] : []), ...(usesAd ? ['adv'] : [])]);
+			const matches = (p: Row) => (!usesTime || Math.floor(p.t) === TARGET_DAY) && (!usesAd || p.a === TARGET_AD);
+
+			let y = TOP;
+			let body = '';
+			let read = 0;
+			let pathSkipped = 0;
+			let statSkipped = 0;
+			let readRows = 0;
+			let useful = 0;
+
+			groups.forEach((g, i) => {
+				const firstOfFile = partition && (i === 0 || groups[i - 1].day !== g.day);
+				if (firstOfFile && i > 0) {
+					y += FILE_GAP;
+					body += `<line x1="0" y1="${f(y - FILE_GAP / 2)}" x2="${W}" y2="${f(y - FILE_GAP / 2)}" style="stroke:${COLOR.border}" stroke-dasharray="4 3"/>`;
+				}
+				const timeHit = g.tMax >= TARGET_DAY;
+				const adHit = g.aMin <= TARGET_AD && g.aMax >= TARGET_AD;
+				const pruned = partition && usesTime && g.day !== TARGET_DAY;
+				const skipped = !pruned && ((timeByStats && !timeHit) || (usesAd && !adHit));
+				const isRead = !pruned && !skipped;
+				if (pruned) pathSkipped++;
+				else if (skipped) statSkipped++;
+				else {
+					read++;
+					readRows += g.rows.length;
+					useful += g.rows.filter(matches).length;
+				}
+
+				const mid = y + ROW_H / 2;
+				let o = '';
+				const label = partition ? (firstOfFile ? `dt=${dayLabel(g.day!)}` : '') : `RG ${i + 1}`;
+				if (label) o += `<text x="4" y="${f(mid + 3.5)}" font-size="10" style="fill:${COLOR.text}">${label}</text>`;
+
+				// 경로로 건너뛴 파일은 푸터(통계)를 아예 열지 않는다
+				const timeColor = timeByStats && !pruned ? (timeHit ? COLOR.hit : COLOR.miss) : COLOR.unused;
+				const adColor = usesAd && !pruned ? (adHit ? COLOR.hit : COLOR.miss) : COLOR.unused;
+				o += `<line x1="${f(tx(g.tMin) + 2)}" y1="${f(mid)}" x2="${f(Math.max(tx(g.tMax) - 2, tx(g.tMin) + 2))}" y2="${f(mid)}" style="stroke:${timeColor}" stroke-width="4" stroke-linecap="round"/>`;
+				o += `<line x1="${f(ax(g.aMin) + 2)}" y1="${f(mid)}" x2="${f(ax(g.aMax + 1) - 2)}" y2="${f(mid)}" style="stroke:${adColor}" stroke-width="4" stroke-linecap="round"/>`;
+
+				let cx = C_X;
+				for (const c of COLS) {
+					const fill = isRead && needed.has(c.key) ? `fill:${COLOR.read};stroke:${COLOR.read}` : `fill:${COLOR.surface};stroke:${COLOR.border}`;
+					o += `<rect x="${cx}" y="${f(y + 2.5)}" width="${c.w}" height="${ROW_H - 5}" rx="2" style="${fill}"/>`;
+					cx += c.w + 4;
+				}
+
+				body += pruned
+					? `<rect x="0" y="${f(y)}" width="${W}" height="${ROW_H}" style="fill:${COLOR.pruned}"/><g opacity="0.4">${o}</g>`
+					: o;
+				y += ROW_H;
+			});
+
+			const bottom = y;
+			const H = bottom + 22;
+			let back = '';
+			if (usesTime) back += `<rect x="${f(tx(TARGET_DAY))}" y="${TOP - 4}" width="${f(T_W / DAYS)}" height="${f(bottom - TOP + 8)}" style="fill:${COLOR.target}"/>`;
+			if (usesAd) back += `<rect x="${f(ax(TARGET_AD))}" y="${TOP - 4}" width="${f(A_W / ADS)}" height="${f(bottom - TOP + 8)}" style="fill:${COLOR.target}"/>`;
+
+			const text = (x: number, yy: number, s: string, anchor = 'start') =>
+				`<text x="${f(x)}" y="${f(yy)}" font-size="10" text-anchor="${anchor}" style="fill:${COLOR.text}">${s}</text>`;
+			let head = text(4, 18, partition ? '파일' : 'row group');
+			head += text(T_X, 18, '시간 min~max');
+			head += text(A_X, 18, '광고주 min~max');
+			let cx = C_X;
+			for (const c of COLS) {
+				head += text(cx + c.w / 2, 18, c.label, 'middle');
+				cx += c.w + 4;
+			}
+			let foot = text(T_X, bottom + 16, 'D-7') + text(T_X + T_W, bottom + 16, '어제', 'end');
+			foot += text(A_X, bottom + 16, LETTERS[0]) + text(A_X + A_W, bottom + 16, LETTERS[ADS - 1], 'end');
+
+			svg.setAttribute('viewBox', `0 0 ${W} ${f(H)}`);
+			svg.innerHTML = back + head + body + foot;
+
+			const readBytes = readRows * COLS.filter((c) => needed.has(c.key)).reduce((s, c) => s + c.bytes, 0);
+			stat('groups').textContent = `${read} / ${groups.length}`;
+			stat('bytes').textContent = `${((readBytes / (N * ROW_BYTES)) * 100).toFixed(1)}%`;
+			stat('useful').textContent = readRows ? `${((useful / readRows) * 100).toFixed(1)}%` : '-';
+
+			const skips = [pathSkipped ? `경로로 ${pathSkipped}개` : '', statSkipped ? `통계로 ${statSkipped}개` : ''].filter(Boolean).join(', ');
+			status.textContent = `${skips ? `${skips}를 건너뛰고` : '하나도 못 건너뛰고'} row group ${read}개를 읽었어. ${partition && !usesTime ? '날짜 조건이 없어서 파티션은 도움이 안 되고, 날짜마다 광고주 A가 있는 row group을 하나씩 읽어.' : NOTE[order]}`;
+		}
+
+		root.querySelectorAll<HTMLButtonElement>('[data-order]').forEach((b) =>
+			b.addEventListener('click', () => {
+				order = b.dataset.order as Order;
+				root.querySelectorAll<HTMLButtonElement>('[data-order]').forEach((x) => x.setAttribute('aria-pressed', String(x === b)));
+				draw();
+			}),
+		);
+		root.querySelector<HTMLSelectElement>('[data-input="query"]')!.addEventListener('change', (e) => {
+			query = (e.target as HTMLSelectElement).value as Query;
+			draw();
+		});
+		root.querySelector<HTMLInputElement>('[data-input="count"]')!.addEventListener('input', (e) => {
+			count = Number((e.target as HTMLInputElement).value);
+			root.querySelector<HTMLOutputElement>('[data-out="count"]')!.textContent = String(count);
+			draw();
+		});
+		root.querySelector<HTMLButtonElement>('[data-act="new"]')!.addEventListener('click', () => {
+			seed += 1;
+			makeData();
+			draw();
+		});
+
+		makeData();
+		draw();
+	}
+
+	document.querySelectorAll<HTMLElement>('[data-rowgroup]').forEach(setup);
+</script>

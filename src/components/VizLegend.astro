@@ -12,6 +12,7 @@ type Shape =
 	| 'dashed-ring' // 점선 원 테두리
 	| 'square' // 채운 네모
 	| 'square-outline' // 빈 네모
+	| 'dashed-square' // 점선 네모
 	| 'area' // 칠한 영역
 	| 'tick' // 축 위 눈금
 	| 'cross'; // × 표시
@@ -43,6 +44,7 @@ const { items } = Astro.props;
 					{shape === 'dashed-ring' && <circle cx="8" cy="8" r="6" fill="none" style={`stroke: ${color}`} stroke-width="1.6" stroke-dasharray="2.5 2" />}
 					{shape === 'square' && <rect x="4" y="4" width="8" height="8" rx="1.5" style={`fill: ${color}`} />}
 					{shape === 'square-outline' && <rect x="4" y="4" width="8" height="8" rx="1.5" style={`fill: var(--rs-surface); stroke: ${color}`} stroke-width="1.4" />}
+					{shape === 'dashed-square' && <rect x="3" y="3" width="10" height="10" rx="1.5" fill="none" style={`stroke: ${color}`} stroke-width="1.4" stroke-dasharray="2.5 2" />}
 					{shape === 'area' && <rect x="1" y="3" width="14" height="10" rx="2" style={`fill: ${color}; stroke: var(--rs-border)`} />}
 					{shape === 'tick' && <rect x="5" y="1" width="6" height="14" rx="1" style={`fill: ${color}`} />}
 					{shape === 'cross' && <path d="M4 4L12 12M4 12L12 4" style={`stroke: ${color}`} stroke-width="1.8" stroke-linecap="round" />}

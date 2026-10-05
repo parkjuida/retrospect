@@ -1,0 +1,235 @@
+---
+// (시간, 광고주) 칸들을 정렬 순서대로 파일에 놓고 row group으로 자를 때, 사각형 조건 하나가 row group을 몇 개 읽는지 보여주는 시각화.
+// 한 열 기준 정렬과 Z-order(두 열의 비트를 번갈아 섞은 순서)를 비교한다.
+// .mdx 노트에서 import 해서 <ZOrderViz /> 로 쓴다. 공통 스타일은 src/styles/viz.css.
+import VizLegend from './VizLegend.astro';
+---
+
+<div class="viz not-content" data-zorder>
+	<div class="viz-row">
+		<div class="viz-group" role="group" aria-label="정렬 순서">
+			<button type="button" data-order="time" aria-pressed="false">시간 → 광고주 순</button>
+			<button type="button" data-order="adv" aria-pressed="false">광고주 → 시간 순</button>
+			<button type="button" data-order="z" aria-pressed="true">Z-order</button>
+		</div>
+	</div>
+
+	<div class="viz-row">
+		<div class="viz-group" role="group" aria-label="쿼리 조건">
+			<button type="button" data-preset="day">어제</button>
+			<button type="button" data-preset="ad">광고주 A</button>
+			<button type="button" data-preset="both" aria-pressed="false">어제 + 광고주 A</button>
+			<button type="button" data-preset="range" aria-pressed="true">최근 3일 + 광고주 A~B</button>
+		</div>
+		<label class="viz-field">
+			<span>row group 크기 (칸)</span>
+			<input type="range" data-input="size" min="2" max="16" step="2" value="8" />
+			<output data-out="size">8</output>
+		</label>
+	</div>
+
+	<svg class="viz-canvas" data-map viewBox="0 0 600 352" role="img" aria-label="Z-order 격자와 파일 안 순서"></svg>
+
+	<div class="viz-stats">
+		<div class="viz-stat"><p class="label">읽은 row group</p><p class="value" data-stat="groups">-</p></div>
+		<div class="viz-stat"><p class="label">읽은 칸 / 필요한 칸</p><p class="value" data-stat="cells">-</p></div>
+		<div class="viz-stat"><p class="label">필요한 칸이 놓인 연속 구간</p><p class="value" data-stat="runs">-</p></div>
+	</div>
+
+	<p class="viz-status" data-status aria-live="polite"></p>
+
+	<VizLegend
+		items={[
+			{ shape: 'dashed-square', color: 'var(--rs-reference)', label: '쿼리 조건 (격자를 끌어서 바꿀 수 있음)' },
+			{ shape: 'square', color: 'var(--rs-path)', label: '읽은 칸 중 조건에 맞는 칸' },
+			{ shape: 'area', color: 'var(--rs-emphasis-low)', label: '같은 row group이라 같이 읽은 칸 (낭비)' },
+			{ shape: 'square-outline', color: 'var(--rs-border)', label: '안 읽은 칸' },
+			{ shape: 'thin-line', color: 'var(--rs-neutral)', label: '파일에 놓이는 순서 (row group마다 끊기고, 점이 시작)' },
+		]}
+	/>
+</div>
+
+<script>
+	import { toViewBox } from '../scripts/viz';
+
+	type Order = 'time' | 'adv' | 'z';
+	type Rect = { x0: number; x1: number; y0: number; y1: number };
+	type Cell = { x: number; y: number }; // x: 시간 칸 (7 = 어제), y: 광고주 (0 = A)
+
+	const N = 8;
+	const DAY = ['D-8', 'D-7', 'D-6', 'D-5', 'D-4', 'D-3', 'D-2', '어제'];
+	const AD = 'ABCDEFGH';
+
+	const W = 600;
+	const CELL = 32;
+	const GX = (W - N * CELL) / 2;
+	const GY = 8;
+	const STRIP_Y = GY + N * CELL + 52;
+	const STRIP_X = 28;
+	const STRIP_CELL = (W - 2 * STRIP_X) / (N * N);
+
+	const PRESETS: Record<string, Rect> = {
+		day: { x0: 7, x1: 7, y0: 0, y1: 7 },
+		ad: { x0: 0, x1: 7, y0: 0, y1: 0 },
+		both: { x0: 7, x1: 7, y0: 0, y1: 0 },
+		range: { x0: 5, x1: 7, y0: 0, y1: 1 },
+	};
+
+	const NOTE: Record<Order, string> = {
+		time: '시간이 같은 칸끼리 붙어 있어서 날짜 조건은 잘 건너뛰지만, 광고주 조건은 날짜마다 흩어져 있어.',
+		adv: '광고주가 같은 칸끼리 붙어 있어서 광고주 조건은 잘 건너뛰지만, 날짜 조건은 광고주마다 흩어져 있어.',
+		z: 'Z자를 그리며 2×2, 4×4 블록을 차례로 채워서, 어느 쪽 조건이든 필요한 칸이 몇 개의 블록에 모여.',
+	};
+
+	// 색은 tokens.css의 역할 토큰만 쓴다
+	const COLOR = {
+		need: 'var(--rs-path)',
+		waste: 'var(--rs-emphasis-low)',
+		wasteLine: 'var(--rs-emphasis)',
+		border: 'var(--rs-border)',
+		surface: 'var(--rs-surface)',
+		query: 'var(--rs-reference)',
+		curve: 'var(--rs-neutral)',
+		muted: 'var(--rs-text-muted)',
+	};
+
+	const f = (v: number) => v.toFixed(1);
+
+	/** 광고주 3비트와 시간 3비트를 번갈아 섞은 값. 2×2 안에서 Z자(→ ↙ →)로 돈다 */
+	function zValue(c: Cell) {
+		let z = 0;
+		for (let b = 2; b >= 0; b--) z = (z << 2) | (((c.y >> b) & 1) << 1) | ((c.x >> b) & 1);
+		return z;
+	}
+
+	function setup(root: HTMLElement) {
+		const svg = root.querySelector<SVGSVGElement>('[data-map]')!;
+		const status = root.querySelector<HTMLElement>('[data-status]')!;
+		const stat = (name: string) => root.querySelector<HTMLElement>(`[data-stat="${name}"]`)!;
+
+		let order: Order = 'z';
+		let size = 8;
+		let query: Rect = { ...PRESETS.range };
+
+		const cells: Cell[] = Array.from({ length: N * N }, (_, i) => ({ x: i % N, y: Math.floor(i / N) }));
+		const inQuery = (c: Cell) => c.x >= query.x0 && c.x <= query.x1 && c.y >= query.y0 && c.y <= query.y1;
+
+		function sequence() {
+			const key = order === 'time' ? (c: Cell) => c.x * N + c.y : order === 'adv' ? (c: Cell) => c.y * N + c.x : zValue;
+			return [...cells].sort((a, b) => key(a) - key(b));
+		}
+
+		function draw() {
+			const seq = sequence();
+			const groups: Cell[][] = [];
+			for (let i = 0; i < seq.length; i += size) groups.push(seq.slice(i, i + size));
+
+			// min/max가 조건과 겹치는 row group은 읽는다
+			const readGroup = groups.map((g) => {
+				const xs = g.map((c) => c.x);
+				const ys = g.map((c) => c.y);
+				return Math.max(...xs) >= query.x0 && Math.min(...xs) <= query.x1 && Math.max(...ys) >= query.y0 && Math.min(...ys) <= query.y1;
+			});
+			const groupOf = new Map<Cell, number>();
+			groups.forEach((g, k) => g.forEach((c) => groupOf.set(c, k)));
+			const state = (c: Cell) => (!readGroup[groupOf.get(c)!] ? 'skip' : inQuery(c) ? 'need' : 'waste');
+			const fill = (s: string) =>
+				s === 'need' ? `fill:${COLOR.need};stroke:${COLOR.need}` : s === 'waste' ? `fill:${COLOR.waste};stroke:${COLOR.wasteLine}` : `fill:${COLOR.surface};stroke:${COLOR.border}`;
+
+			let o = '';
+			const cx = (c: Cell) => GX + c.x * CELL + CELL / 2;
+			const cy = (c: Cell) => GY + c.y * CELL + CELL / 2;
+
+			for (const c of cells) {
+				o += `<rect x="${GX + c.x * CELL + 1.5}" y="${GY + c.y * CELL + 1.5}" width="${CELL - 3}" height="${CELL - 3}" rx="3" style="${fill(state(c))}"/>`;
+			}
+			for (const g of groups) {
+				o += `<polyline points="${g.map((c) => `${cx(c)},${cy(c)}`).join(' ')}" fill="none" style="stroke:${COLOR.curve}" stroke-width="1.4" stroke-linejoin="round"/>`;
+				o += `<circle cx="${cx(g[0])}" cy="${cy(g[0])}" r="2.4" style="fill:${COLOR.curve}"/>`;
+			}
+			o += `<rect x="${GX + query.x0 * CELL - 1}" y="${GY + query.y0 * CELL - 1}" width="${(query.x1 - query.x0 + 1) * CELL + 2}" height="${(query.y1 - query.y0 + 1) * CELL + 2}" rx="4" fill="none" style="stroke:${COLOR.query}" stroke-width="2.2" stroke-dasharray="5 3"/>`;
+
+			// 축
+			DAY.forEach((d, x) => (o += `<text x="${GX + x * CELL + CELL / 2}" y="${GY + N * CELL + 14}" font-size="9" text-anchor="middle" style="fill:${COLOR.muted}">${d}</text>`));
+			[...AD].forEach((a, y) => (o += `<text x="${GX - 8}" y="${GY + y * CELL + CELL / 2 + 4}" font-size="10" text-anchor="end" style="fill:${COLOR.muted}">${a}</text>`));
+			o += `<text x="${GX + N * CELL + 10}" y="${GY + N * CELL + 14}" font-size="10" style="fill:${COLOR.muted}">시간 →</text>`;
+			o += `<text x="${GX - 24}" y="${GY + 12}" font-size="10" text-anchor="end" style="fill:${COLOR.muted}">광고주 ↓</text>`;
+
+			// 파일 안 순서
+			o += `<text x="${STRIP_X}" y="${STRIP_Y - 8}" font-size="10" style="fill:${COLOR.muted}">파일에 놓이는 순서 (왼쪽부터), 세로선은 row group 경계</text>`;
+			seq.forEach((c, i) => {
+				o += `<rect x="${f(STRIP_X + i * STRIP_CELL + 0.5)}" y="${STRIP_Y}" width="${f(STRIP_CELL - 1)}" height="18" rx="1" style="${fill(state(c))}"/>`;
+			});
+			for (let i = size; i < seq.length; i += size) {
+				const x = STRIP_X + i * STRIP_CELL;
+				o += `<line x1="${f(x)}" y1="${STRIP_Y - 3}" x2="${f(x)}" y2="${STRIP_Y + 21}" style="stroke:${COLOR.muted}" stroke-width="1.2"/>`;
+			}
+
+			svg.innerHTML = o;
+
+			const read = readGroup.filter(Boolean).length;
+			const need = cells.filter(inQuery).length;
+			let runs = 0;
+			seq.forEach((c, i) => {
+				if (inQuery(c) && (i === 0 || !inQuery(seq[i - 1]))) runs++;
+			});
+			stat('groups').textContent = `${read} / ${groups.length}`;
+			stat('cells').textContent = `${read * size} / ${need}`;
+			stat('runs').textContent = `${runs}개`;
+			status.textContent = `필요한 ${need}칸이 파일 안에서 ${runs}개 구간에 놓여 있어서 row group ${read}개를 읽었어. ${NOTE[order]}`;
+		}
+
+		root.querySelectorAll<HTMLButtonElement>('[data-order]').forEach((b) =>
+			b.addEventListener('click', () => {
+				order = b.dataset.order as Order;
+				root.querySelectorAll<HTMLButtonElement>('[data-order]').forEach((x) => x.setAttribute('aria-pressed', String(x === b)));
+				draw();
+			}),
+		);
+		const presetButtons = root.querySelectorAll<HTMLButtonElement>('[data-preset]');
+		presetButtons.forEach((b) =>
+			b.addEventListener('click', () => {
+				query = { ...PRESETS[b.dataset.preset!] };
+				presetButtons.forEach((x) => x.setAttribute('aria-pressed', String(x === b)));
+				draw();
+			}),
+		);
+		root.querySelector<HTMLInputElement>('[data-input="size"]')!.addEventListener('input', (e) => {
+			size = Number((e.target as HTMLInputElement).value);
+			root.querySelector<HTMLOutputElement>('[data-out="size"]')!.textContent = String(size);
+			draw();
+		});
+
+		// 격자를 끌어서 조건 사각형 정하기
+		const cellAt = (e: PointerEvent) => {
+			const p = toViewBox(svg, e);
+			const x = Math.floor((p.x - GX) / CELL);
+			const y = Math.floor((p.y - GY) / CELL);
+			return x >= 0 && x < N && y >= 0 && y < N ? { x, y } : null;
+		};
+		let anchor: Cell | null = null;
+		const stretch = (c: Cell) => {
+			query = { x0: Math.min(anchor!.x, c.x), x1: Math.max(anchor!.x, c.x), y0: Math.min(anchor!.y, c.y), y1: Math.max(anchor!.y, c.y) };
+			presetButtons.forEach((x) => x.setAttribute('aria-pressed', 'false'));
+			draw();
+		};
+		svg.addEventListener('pointerdown', (e) => {
+			const c = cellAt(e);
+			if (!c) return;
+			anchor = c;
+			svg.setPointerCapture(e.pointerId);
+			stretch(c);
+		});
+		svg.addEventListener('pointermove', (e) => {
+			const c = anchor && cellAt(e);
+			if (c) stretch(c);
+		});
+		const release = () => (anchor = null);
+		svg.addEventListener('pointerup', release);
+		svg.addEventListener('pointercancel', release);
+
+		draw();
+	}
+
+	document.querySelectorAll<HTMLElement>('[data-zorder]').forEach(setup);
+</script>
