@@ -7,6 +7,7 @@ export const categories = [
 	{ slug: 'database', label: '데이터베이스' },
 	{ slug: 'data-structure', label: '자료구조' },
 	{ slug: 'algorithm', label: '알고리즘' },
+	{ slug: 'security', label: '보안 · 암호' },
 	{ slug: 'computer-architecture', label: '컴퓨터 구조' },
 	{ slug: 'language', label: '언어 · 런타임' },
 	{ slug: 'system-design', label: '시스템 설계' },

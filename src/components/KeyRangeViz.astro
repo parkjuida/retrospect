@@ -1,0 +1,226 @@
+---
+// 기본 키가 무작위인지 증가하는지에 따라, INSERT 전에 "이미 있나?"를 확인할 DiskRowSet 수가 어떻게 달라지는지 보여주는 시각화.
+// 메모리에 있는 DiskRowSet별 키 min~max로 먼저 거르고, 범위에 드는 파일만 블룸 필터를 본다.
+// .mdx 노트에서 import 해서 <KeyRangeViz /> 로 쓴다. 공통 스타일은 src/styles/viz.css.
+import VizLegend from './VizLegend.astro';
+---
+
+<div class="viz not-content" data-keyrange>
+	<div class="viz-row">
+		<div class="viz-group" role="group" aria-label="기본 키">
+			<button type="button" data-mode="random" aria-pressed="true">A: 무작위 키 (광고 ID)</button>
+			<button type="button" data-mode="inc" aria-pressed="false">B: 증가하는 키 (시간, 광고 ID)</button>
+		</div>
+	</div>
+	<div class="viz-row">
+		<div class="viz-group">
+			<button type="button" data-act="one">INSERT 1건</button>
+			<button type="button" data-act="many">INSERT 50건</button>
+			<button type="button" data-act="compact">compaction</button>
+			<button type="button" data-act="reset">처음으로</button>
+		</div>
+	</div>
+
+	<svg class="viz-canvas is-static" data-map viewBox="0 0 600 200" role="img" aria-label="DiskRowSet별 키 범위와 새 키"></svg>
+
+	<div class="viz-stats">
+		<div class="viz-stat"><p class="label">DiskRowSet</p><p class="value" data-stat="count">-</p></div>
+		<div class="viz-stat"><p class="label">방금 INSERT가 블룸 필터를 본 파일</p><p class="value" data-stat="last">-</p></div>
+		<div class="viz-stat"><p class="label">INSERT 한 건당 평균</p><p class="value" data-stat="avg">-</p></div>
+	</div>
+
+	<p class="viz-status" data-status aria-live="polite"></p>
+
+	<VizLegend
+		items={[
+			{ shape: 'tick', color: 'var(--rs-emphasis)', label: '새로 넣을 키' },
+			{ shape: 'dot', color: 'var(--rs-emphasis)', label: 'MemRowSet의 키' },
+			{ shape: 'line', color: 'var(--rs-path)', label: '키 범위에 새 키가 들어서 블룸 필터를 보는 파일' },
+			{ shape: 'line', color: 'var(--rs-neutral)', label: '키 범위만 보고 뺀 파일 (메모리에서 끝)' },
+		]}
+	/>
+</div>
+
+<script>
+	import { seededRandom } from '../scripts/viz';
+
+	type Mode = 'random' | 'inc';
+	type Drs = { id: number; keys: number[] };
+
+	const PER_FLUSH = 20; // MemRowSet이 이만큼 차면 flush
+	const CHUNK = 40; // compaction이 만드는 파일 하나의 행 수
+	const SPACE = 10000; // 무작위 키의 범위
+
+	const W = 600;
+	const AX_L = 92;
+	const AX_R = 584;
+	const TOP = 34;
+	const ROW_H = 15;
+
+	const COLOR = {
+		key: 'var(--rs-emphasis)',
+		hit: 'var(--rs-path)',
+		hitLow: 'var(--rs-path-low)',
+		miss: 'var(--rs-neutral)',
+		missLow: 'var(--rs-neutral-low)',
+		grid: 'var(--rs-border)',
+		text: 'var(--rs-text-muted)',
+	};
+
+	const f = (v: number) => v.toFixed(1);
+
+	function setup(root: HTMLElement) {
+		const svg = root.querySelector<SVGSVGElement>('[data-map]')!;
+		const status = root.querySelector<HTMLElement>('[data-status]')!;
+		const stat = (name: string) => root.querySelector<HTMLElement>(`[data-stat="${name}"]`)!;
+
+		let mode: Mode = 'random';
+		let rnd = seededRandom(11);
+		let disks: Drs[] = [];
+		let mem: number[] = [];
+		let used = new Set<number>();
+		let counter = 0;
+		let nextId = 1;
+		let lastKey: number | null = null;
+		let lastHits: number[] = [];
+		let inserts = 0;
+		let checks = 0;
+
+		function nextKey() {
+			if (mode === 'inc') {
+				counter += 1 + Math.floor(rnd() * 3);
+				return counter;
+			}
+			let k = 0;
+			do k = Math.floor(rnd() * SPACE);
+			while (used.has(k));
+			return k;
+		}
+
+		function flush() {
+			disks.push({ id: nextId++, keys: [...mem].sort((a, b) => a - b) });
+			mem = [];
+		}
+
+		function insert() {
+			const key = nextKey();
+			used.add(key);
+			const hits = disks.filter((d) => d.keys[0] <= key && key <= d.keys[d.keys.length - 1]).map((d) => d.id);
+			lastKey = key;
+			lastHits = hits;
+			inserts++;
+			checks += hits.length;
+			mem.push(key);
+			if (mem.length >= PER_FLUSH) flush();
+		}
+
+		function reset() {
+			rnd = seededRandom(11);
+			disks = [];
+			mem = [];
+			used = new Set();
+			counter = 0;
+			nextId = 1;
+			for (let i = 0; i < 6 * PER_FLUSH + 5; i++) {
+				const key = nextKey();
+				used.add(key);
+				mem.push(key);
+				if (mem.length >= PER_FLUSH) flush();
+			}
+			lastKey = null;
+			lastHits = [];
+			inserts = 0;
+			checks = 0;
+			draw('INSERT를 눌러봐. 새 키가 어느 파일의 키 범위에 드는지 메모리에서 먼저 보고, 드는 파일만 블룸 필터를 확인해.');
+		}
+
+		function compact() {
+			const all = disks.flatMap((d) => d.keys).sort((a, b) => a - b);
+			const before = disks.length;
+			disks = [];
+			for (let i = 0; i < all.length; i += CHUNK) disks.push({ id: nextId++, keys: all.slice(i, i + CHUNK) });
+			lastKey = null;
+			lastHits = [];
+			draw(`DiskRowSet ${before}개를 합쳐서 키 범위가 겹치지 않는 ${disks.length}개로 다시 썼어. 이제 어떤 키든 범위에 드는 파일은 많아야 하나야. ${mode === 'random' ? '하지만 무작위 키로 flush가 다시 쌓이면 범위가 또 겹쳐.' : ''}`);
+		}
+
+		function draw(msg?: string) {
+			const max = mode === 'inc' ? Math.max(counter, 1) * 1.06 : SPACE;
+			const sx = (k: number) => AX_L + (k / max) * (AX_R - AX_L);
+			const text = (x: number, y: number, s: string, anchor = 'start', color = COLOR.text) =>
+				`<text x="${f(x)}" y="${f(y)}" font-size="10" text-anchor="${anchor}" style="fill:${color}">${s}</text>`;
+
+			let o = '';
+			o += text(8, 14, '키 범위', 'start');
+			o += text(AX_L, 14, '0') + text(AX_R, 14, Math.round(max).toLocaleString(), 'end');
+
+			// MemRowSet
+			let y = TOP;
+			o += text(8, y + 4, 'MemRowSet');
+			o += `<line x1="${AX_L}" y1="${y}" x2="${AX_R}" y2="${y}" style="stroke:${COLOR.grid}" stroke-width="0.8"/>`;
+			for (const k of mem) o += `<circle cx="${f(sx(k))}" cy="${y}" r="2.6" style="fill:${COLOR.key}"/>`;
+			y += ROW_H + 6;
+
+			const rowsTop = y;
+			for (const d of disks) {
+				const hit = lastHits.includes(d.id);
+				const lo = sx(d.keys[0]);
+				const hi = Math.max(sx(d.keys[d.keys.length - 1]), lo + 2);
+				o += text(8, y + 4, `DiskRowSet ${d.id}`, 'start', hit ? COLOR.hit : COLOR.text);
+				o += `<rect x="${f(lo)}" y="${f(y - 4)}" width="${f(hi - lo)}" height="8" rx="2" style="fill:${hit ? COLOR.hitLow : COLOR.missLow}"/>`;
+				o += `<line x1="${f(lo)}" y1="${y}" x2="${f(hi)}" y2="${y}" style="stroke:${hit ? COLOR.hit : COLOR.miss}" stroke-width="2" stroke-linecap="round"/>`;
+				y += ROW_H;
+			}
+			if (!disks.length) {
+				o += text(AX_L, y + 4, '아직 없음');
+				y += ROW_H;
+			}
+
+			if (lastKey !== null) {
+				const x = sx(lastKey);
+				o += `<line x1="${f(x)}" y1="${TOP - 10}" x2="${f(x)}" y2="${f(y - 4)}" style="stroke:${COLOR.key}" stroke-width="2"/>`;
+				o += text(x, y + 8, `새 키 ${lastKey.toLocaleString()}`, x > AX_R - 60 ? 'end' : 'middle', COLOR.key);
+				y += 12;
+			}
+
+			svg.setAttribute('viewBox', `0 0 ${W} ${f(Math.max(y + 6, rowsTop + 40))}`);
+			svg.innerHTML = o;
+
+			stat('count').textContent = `${disks.length}개`;
+			stat('last').textContent = lastKey === null ? '-' : `${lastHits.length} / ${disks.length}`;
+			stat('avg').textContent = inserts ? `${(checks / inserts).toFixed(1)}개` : '-';
+
+			if (msg) status.textContent = msg;
+			else if (lastKey !== null) {
+				const n = lastHits.length;
+				let s = `새 키 ${lastKey.toLocaleString()}: DiskRowSet ${disks.length}개 중 ${n}개의 min~max 안에 들어서 ${n ? `그 ${n}개의 블룸 필터를 봤어.` : '디스크는 하나도 안 봤어.'}`;
+				if (mode === 'random' && n > disks.length / 2) s += ' 무작위 키라 파일마다 범위가 거의 전체를 덮어서, flush가 쌓일수록 확인할 파일도 늘어나.';
+				else if (mode === 'random') s += ' compaction으로 범위가 겹치지 않게 된 파일들은 많아야 하나만 걸려. 그 뒤에 flush된 파일은 다시 전체 범위를 덮어.';
+				else s += ' 새 키가 모든 파일의 max보다 커서 메모리의 키 범위만 보고 전부 뺐어. 대신 범위 파티션만 쓰면 이 쓰기가 전부 태블릿 하나로 몰려.';
+				status.textContent = s;
+			}
+		}
+
+		root.querySelectorAll<HTMLButtonElement>('[data-mode]').forEach((b) =>
+			b.addEventListener('click', () => {
+				mode = b.dataset.mode as Mode;
+				root.querySelectorAll<HTMLButtonElement>('[data-mode]').forEach((x) => x.setAttribute('aria-pressed', String(x === b)));
+				reset();
+			}),
+		);
+		root.querySelector<HTMLButtonElement>('[data-act="one"]')!.addEventListener('click', () => {
+			insert();
+			draw();
+		});
+		root.querySelector<HTMLButtonElement>('[data-act="many"]')!.addEventListener('click', () => {
+			for (let i = 0; i < 50; i++) insert();
+			draw();
+		});
+		root.querySelector<HTMLButtonElement>('[data-act="compact"]')!.addEventListener('click', compact);
+		root.querySelector<HTMLButtonElement>('[data-act="reset"]')!.addEventListener('click', reset);
+
+		reset();
+	}
+
+	document.querySelectorAll<HTMLElement>('[data-keyrange]').forEach(setup);
+</script>

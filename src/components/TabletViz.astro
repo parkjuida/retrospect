@@ -1,0 +1,314 @@
+---
+// Kudu 태블릿 하나 안에서 INSERT, UPDATE, DELETE, flush, compaction이 MemRowSet, DiskRowSet, delta를 어떻게 바꾸는지 직접 눌러보는 시각화.
+// .mdx 노트에서 import 해서 <TabletViz /> 로 쓴다. 공통 스타일은 src/styles/viz.css.
+import VizLegend from './VizLegend.astro';
+---
+
+<div class="viz not-content" data-tablet>
+	<div class="viz-row">
+		<div class="viz-group" role="group" aria-label="쓰기">
+			<button type="button" data-act="insert">INSERT</button>
+			<button type="button" data-act="update">UPDATE</button>
+			<button type="button" data-act="delete">DELETE</button>
+		</div>
+		<div class="viz-group" role="group" aria-label="백그라운드 작업과 읽기">
+			<button type="button" data-act="flush">flush</button>
+			<button type="button" data-act="compact">compaction</button>
+			<button type="button" data-act="select">SELECT SUM(비용)</button>
+		</div>
+		<div class="viz-group">
+			<button type="button" data-act="reset">처음으로</button>
+		</div>
+	</div>
+
+	<svg class="viz-canvas is-static" data-map viewBox="0 0 600 300" role="img" aria-label="태블릿 안의 MemRowSet, DiskRowSet, delta"></svg>
+
+	<div class="viz-stats">
+		<div class="viz-stat"><p class="label">MemRowSet 행</p><p class="value" data-stat="mrs">-</p></div>
+		<div class="viz-stat"><p class="label">DiskRowSet</p><p class="value" data-stat="drs">-</p></div>
+		<div class="viz-stat"><p class="label">쌓인 delta</p><p class="value" data-stat="deltas">-</p></div>
+	</div>
+
+	<p class="viz-status" data-status aria-live="polite"></p>
+
+	<VizLegend
+		items={[
+			{ shape: 'square', color: 'var(--rs-emphasis-low)', label: 'MemRowSet의 행 (메모리)' },
+			{ shape: 'square', color: 'var(--rs-path-low)', label: 'DiskRowSet의 열 파일 (한 번 쓰면 안 바뀜)' },
+			{ shape: 'square', color: 'var(--rs-reference-low)', label: 'delta (줄 번호로 가리킴)' },
+			{ shape: 'dot', color: 'var(--rs-reference)', label: 'delta가 덮이는 칸' },
+			{ shape: 'square-outline', color: 'var(--rs-result)', label: '방금 작업한 곳' },
+			{ shape: 'thin-line', color: 'var(--rs-text-muted)', label: '지워짐 표시' },
+		]}
+	/>
+</div>
+
+<script>
+	import { seededRandom } from '../scripts/viz';
+
+	type Row = { key: number; cost: number };
+	type MemRow = Row & { upd?: number; del?: boolean };
+	type Delta = { ord: number; cost?: number; del?: boolean };
+	type Drs = { id: number; rows: Row[]; deltas: Delta[] };
+	type Touch = { mrsKey?: number; drs?: number; ord?: number; delta?: Delta; drsIds?: number[]; allDeltas?: boolean };
+
+	const CAP = 6; // MemRowSet이 이만큼 차면 자동 flush
+
+	const W = 600;
+	const PAD = 8;
+	const CARD_W = 140;
+	const CARD_GAP = 8;
+	const ROW_H = 15;
+
+	const COLOR = {
+		band: 'var(--rs-neutral-low)',
+		mem: 'var(--rs-emphasis-low)',
+		memLine: 'var(--rs-emphasis)',
+		memText: 'var(--rs-emphasis-high)',
+		disk: 'var(--rs-path-low)',
+		diskText: 'var(--rs-path-high)',
+		delta: 'var(--rs-reference-low)',
+		deltaDot: 'var(--rs-reference)',
+		deltaText: 'var(--rs-reference-high)',
+		touch: 'var(--rs-result)',
+		border: 'var(--rs-border)',
+		surface: 'var(--rs-surface)',
+		text: 'var(--rs-text)',
+		muted: 'var(--rs-text-muted)',
+	};
+
+	const f = (v: number) => v.toFixed(1);
+
+	/** DiskRowSet의 각 줄에 delta를 덮은 현재 값. 같은 줄의 delta는 나중 것이 이긴다. */
+	function current(d: Drs) {
+		return d.rows.map((r, ord) => {
+			let cost = r.cost;
+			let del = false;
+			let changed = false;
+			for (const x of d.deltas) {
+				if (x.ord !== ord) continue;
+				if (x.del) del = true;
+				else if (x.cost !== undefined) {
+					cost = x.cost;
+					changed = true;
+				}
+			}
+			return { key: r.key, cost, del, changed };
+		});
+	}
+
+	function setup(root: HTMLElement) {
+		const svg = root.querySelector<SVGSVGElement>('[data-map]')!;
+		const status = root.querySelector<HTMLElement>('[data-status]')!;
+		const stat = (name: string) => root.querySelector<HTMLElement>(`[data-stat="${name}"]`)!;
+
+		let rnd = seededRandom(3);
+		let mem: MemRow[] = [];
+		let disks: Drs[] = [];
+		let nextId = 1;
+		let touch: Touch = {};
+
+		const pick = <T,>(list: T[]) => list[Math.floor(rnd() * list.length)];
+		const newCost = () => 100 + 10 * Math.floor(rnd() * 80);
+		const allKeys = () => new Set([...mem.map((r) => r.key), ...disks.flatMap((d) => d.rows.map((r) => r.key))]);
+		function newKey() {
+			const used = allKeys();
+			let k = 0;
+			do k = 100 + Math.floor(rnd() * 900);
+			while (used.has(k));
+			return k;
+		}
+		const sortMem = () => mem.sort((a, b) => a.key - b.key);
+
+		function reset() {
+			rnd = seededRandom(3);
+			nextId = 1;
+			disks = [];
+			mem = [];
+			for (let i = 0; i < 2; i++) {
+				const rows: Row[] = [];
+				const keys = new Set<number>();
+				while (keys.size < 5) keys.add(newKey());
+				[...keys].sort((a, b) => a - b).forEach((key) => rows.push({ key, cost: newCost() }));
+				disks.push({ id: nextId++, rows, deltas: [] });
+			}
+			disks[0].deltas.push({ ord: 2, cost: newCost() });
+			for (let i = 0; i < 2; i++) mem.push({ key: newKey(), cost: newCost() });
+			sortMem();
+			touch = {};
+			draw('MemRowSet에 2행, DiskRowSet 2개, delta 1개인 태블릿이야. 버튼을 눌러 하나씩 해봐.');
+		}
+
+		/** 살아 있는 행 중 하나: MemRowSet 쪽이면 {mem}, DiskRowSet 쪽이면 {disk, ord} */
+		function pickLive() {
+			const live: ({ mem: MemRow } | { disk: Drs; ord: number })[] = [];
+			mem.filter((r) => !r.del).forEach((r) => live.push({ mem: r }));
+			disks.forEach((d) => current(d).forEach((r, ord) => !r.del && live.push({ disk: d, ord })));
+			return live.length ? pick(live) : null;
+		}
+
+		function flush(): string {
+			const live = mem.filter((r) => !r.del);
+			if (!mem.length) return 'MemRowSet이 비어 있어서 flush할 게 없어.';
+			const dropped = mem.length - live.length;
+			const id = nextId++;
+			disks.push({ id, rows: live.map((r) => ({ key: r.key, cost: r.upd ?? r.cost })), deltas: [] });
+			mem = [];
+			touch = { drsIds: [id] };
+			return `MemRowSet ${live.length}행을 기본 키 순 그대로 열 파일(DiskRowSet ${id})로 썼어. 이제 줄 번호가 생겼고, 메모리에서 고친 값은 고친 결과로 들어갔어.${dropped ? ` 지운 ${dropped}행은 빠졌어.` : ''}`;
+		}
+
+		const actions: Record<string, () => string> = {
+			insert() {
+				const key = newKey();
+				const cost = newCost();
+				mem.push({ key, cost });
+				sortMem();
+				touch = { mrsKey: key };
+				let msg = `INSERT (${key}, 비용 ${cost}): DiskRowSet ${disks.length}개에 같은 키가 없는지 확인하고 MemRowSet에 기본 키 순으로 넣었어.`;
+				if (mem.length >= CAP) msg += ` MemRowSet이 ${CAP}행으로 차서 바로 flush했어. ${flush()}`;
+				return msg;
+			},
+			update() {
+				const t = pickLive();
+				if (!t) return '고칠 행이 없어.';
+				const cost = newCost();
+				if ('mem' in t) {
+					const before = t.mem.upd ?? t.mem.cost;
+					t.mem.upd = cost;
+					touch = { mrsKey: t.mem.key };
+					return `UPDATE ${t.mem.key} 비용 ${before} → ${cost}: 아직 MemRowSet에 있어서 메모리 안의 그 행에 바로 붙였어.`;
+				}
+				const delta: Delta = { ord: t.ord, cost };
+				t.disk.deltas.push(delta);
+				touch = { drs: t.disk.id, ord: t.ord, delta };
+				return `UPDATE ${t.disk.rows[t.ord].key} 비용 → ${cost}: 키 범위, 블룸 필터, 기본 키 인덱스로 DiskRowSet ${t.disk.id}의 ${t.ord + 1}번째 줄을 찾고, 열 파일은 그대로 둔 채 "${t.ord + 1}번째 줄 비용 = ${cost}"만 delta로 적었어.`;
+			},
+			delete() {
+				const t = pickLive();
+				if (!t) return '지울 행이 없어.';
+				if ('mem' in t) {
+					t.mem.del = true;
+					touch = { mrsKey: t.mem.key };
+					return `DELETE ${t.mem.key}: MemRowSet의 그 행에 "지워짐"을 붙였어. flush할 때 빠져.`;
+				}
+				const delta: Delta = { ord: t.ord, del: true };
+				t.disk.deltas.push(delta);
+				touch = { drs: t.disk.id, ord: t.ord, delta };
+				return `DELETE ${t.disk.rows[t.ord].key}: DiskRowSet ${t.disk.id}의 ${t.ord + 1}번째 줄에 "지워짐" delta만 적었어. 열 파일에는 아직 남아 있고, 실제로 없어지는 건 compaction 때야.`;
+			},
+			flush,
+			compact() {
+				const deltaCount = disks.reduce((s, d) => s + d.deltas.length, 0);
+				if (disks.length <= 1 && !deltaCount) return '합칠 DiskRowSet도, 반영할 delta도 없어.';
+				const merged = disks.flatMap(current);
+				const live = merged.filter((r) => !r.del).sort((a, b) => a.key - b.key);
+				const before = disks.length;
+				const id = nextId++;
+				disks = [{ id, rows: live.map((r) => ({ key: r.key, cost: r.cost })), deltas: [] }];
+				touch = { drsIds: [id] };
+				return `DiskRowSet ${before}개의 열 파일과 delta ${deltaCount}개를 읽어서, 기본 키 순으로 정렬된 DiskRowSet ${id} 하나로 다시 썼어. 줄 번호가 새로 매겨지고 delta는 원본에 합쳐졌어.${merged.length - live.length ? ` 지워진 ${merged.length - live.length}행은 이제 실제로 없어졌어.` : ''} (실제 Kudu는 키 범위가 겹치는 것끼리, 일정 크기씩 나눠서 합친다.)`;
+			},
+			select() {
+				let sum = 0;
+				let fileRows = 0;
+				for (const d of disks) {
+					fileRows += d.rows.length;
+					for (const r of current(d)) if (!r.del) sum += r.cost;
+				}
+				const memLive = mem.filter((r) => !r.del);
+				for (const r of memLive) sum += r.upd ?? r.cost;
+				const deltaCount = disks.reduce((s, d) => s + d.deltas.length, 0);
+				touch = { allDeltas: true, drsIds: disks.map((d) => d.id) };
+				return `SELECT SUM(비용) = ${sum.toLocaleString()}: 열 파일에서 비용 열 ${fileRows}칸만 읽고(ID 열은 안 읽어도 돼), ${deltaCount ? `delta ${deltaCount}개를 줄 번호 자리에 덮고` : '덮을 delta는 없고'}, MemRowSet ${memLive.length}행을 더했어.${deltaCount ? ' delta가 많을수록 읽고 덮을 게 늘어나.' : ''}`;
+			},
+		};
+
+		function draw(msg: string) {
+			const text = (x: number, y: number, s: string, opts: { anchor?: string; color?: string; size?: number; weight?: number } = {}) =>
+				`<text x="${f(x)}" y="${f(y)}" font-size="${opts.size ?? 10}" text-anchor="${opts.anchor ?? 'start'}" ${opts.weight ? `font-weight="${opts.weight}"` : ''} style="fill:${opts.color ?? COLOR.text}">${s}</text>`;
+			const outline = (x: number, y: number, w: number, h: number) =>
+				`<rect x="${f(x - 1.5)}" y="${f(y - 1.5)}" width="${f(w + 3)}" height="${f(h + 3)}" rx="3" fill="none" style="stroke:${COLOR.touch}" stroke-width="2"/>`;
+
+			let o = '';
+
+			// MemRowSet
+			o += `<rect x="${PAD}" y="${PAD}" width="${W - 2 * PAD}" height="58" rx="6" style="fill:${COLOR.band}"/>`;
+			o += text(PAD + 8, PAD + 15, 'MemRowSet: 메모리, 행 기준, 기본 키 순', { color: COLOR.muted });
+			if (!mem.length) o += text(PAD + 8, PAD + 42, '비어 있음', { color: COLOR.muted });
+			mem.forEach((r, i) => {
+				const x = PAD + 8 + i * 96;
+				const y = PAD + 24;
+				const label = r.upd !== undefined ? `${r.key}: ${r.cost}→${r.upd}` : `${r.key}: ${r.cost}`;
+				o += `<rect x="${x}" y="${y}" width="90" height="24" rx="4" style="fill:${COLOR.mem};stroke:${COLOR.memLine}"/>`;
+				o += text(x + 45, y + 16, label, { anchor: 'middle', color: r.del ? COLOR.muted : COLOR.memText });
+				if (r.del) o += `<line x1="${x + 8}" y1="${y + 12}" x2="${x + 82}" y2="${y + 12}" style="stroke:${COLOR.muted}" stroke-width="1.2"/>`;
+				if (touch.mrsKey === r.key) o += outline(x, y, 90, 24);
+			});
+
+			// DiskRowSet 카드
+			let y0 = PAD + 58 + 22;
+			o += text(PAD, y0 - 6, 'DiskRowSet: 디스크, 열 기준, 한 번 쓰면 안 바뀜', { color: COLOR.muted });
+			const perRow = Math.floor((W - 2 * PAD + CARD_GAP) / (CARD_W + CARD_GAP));
+			const cardH = (d: Drs) => 50 + d.rows.length * ROW_H + 22 + Math.max(1, d.deltas.length) * ROW_H;
+			if (!disks.length) o += text(PAD, y0 + 14, '아직 없음', { color: COLOR.muted });
+			for (let start = 0; start < disks.length; start += perRow) {
+				const line = disks.slice(start, start + perRow);
+				const lineH = Math.max(...line.map(cardH));
+				line.forEach((d, j) => {
+					const x = PAD + j * (CARD_W + CARD_GAP);
+					const h = cardH(d);
+					const cur = current(d);
+					o += `<rect x="${x}" y="${y0}" width="${CARD_W}" height="${h}" rx="6" style="fill:${COLOR.surface};stroke:${COLOR.border}"/>`;
+					if (touch.drsIds?.includes(d.id) && !touch.allDeltas) o += outline(x, y0, CARD_W, h);
+					o += text(x + 8, y0 + 15, `DiskRowSet ${d.id}`, { weight: 600 });
+					if (d.rows.length) o += text(x + CARD_W - 8, y0 + 15, `키 ${d.rows[0].key}~${d.rows[d.rows.length - 1].key}`, { anchor: 'end', color: COLOR.muted, size: 9 });
+					o += text(x + 16, y0 + 33, '줄', { anchor: 'middle', color: COLOR.muted, size: 9 });
+					o += text(x + 52, y0 + 33, 'ID 열', { anchor: 'middle', color: COLOR.muted, size: 9 });
+					o += text(x + 105, y0 + 33, '비용 열', { anchor: 'middle', color: COLOR.muted, size: 9 });
+					d.rows.forEach((r, ord) => {
+						const ry = y0 + 40 + ord * ROW_H;
+						o += text(x + 16, ry + 10.5, String(ord + 1), { anchor: 'middle', color: COLOR.muted, size: 9 });
+						o += `<rect x="${x + 30}" y="${ry}" width="44" height="${ROW_H - 2}" style="fill:${COLOR.disk}"/>`;
+						o += `<rect x="${x + 78}" y="${ry}" width="54" height="${ROW_H - 2}" style="fill:${COLOR.disk}"/>`;
+						o += text(x + 52, ry + 10, String(r.key), { anchor: 'middle', color: COLOR.diskText });
+						o += text(x + 105, ry + 10, String(r.cost), { anchor: 'middle', color: COLOR.diskText });
+						if (cur[ord].changed || cur[ord].del) o += `<circle cx="${x + 127}" cy="${f(ry + (ROW_H - 2) / 2)}" r="2.6" style="fill:${COLOR.deltaDot}"/>`;
+						if (cur[ord].del) o += `<line x1="${x + 30}" y1="${f(ry + 6.5)}" x2="${x + 132}" y2="${f(ry + 6.5)}" style="stroke:${COLOR.muted}" stroke-width="1.2"/>`;
+						if (touch.drs === d.id && touch.ord === ord) o += outline(x + 30, ry, 102, ROW_H - 2);
+					});
+					const dy = y0 + 40 + d.rows.length * ROW_H + 8;
+					o += text(x + 8, dy + 9, 'delta', { color: COLOR.muted, size: 9 });
+					if (!d.deltas.length) o += text(x + 8, dy + 24, '없음', { color: COLOR.muted, size: 9 });
+					d.deltas.forEach((x2, i) => {
+						const ly = dy + 14 + i * ROW_H;
+						o += `<rect x="${x + 6}" y="${ly}" width="${CARD_W - 12}" height="${ROW_H - 2}" rx="2" style="fill:${COLOR.delta}"/>`;
+						o += text(x + 12, ly + 10, x2.del ? `${x2.ord + 1}번째 줄: 지워짐` : `${x2.ord + 1}번째 줄: 비용 = ${x2.cost}`, { color: COLOR.deltaText });
+						if (touch.delta === x2 || touch.allDeltas) o += outline(x + 6, ly, CARD_W - 12, ROW_H - 2);
+					});
+				});
+				y0 += lineH + CARD_GAP;
+			}
+
+			svg.setAttribute('viewBox', `0 0 ${W} ${f(Math.max(y0, PAD + 58 + 60))}`);
+			svg.innerHTML = o;
+
+			stat('mrs').textContent = `${mem.length} / ${CAP}`;
+			stat('drs').textContent = `${disks.length}개`;
+			stat('deltas').textContent = `${disks.reduce((s, d) => s + d.deltas.length, 0)}개`;
+			status.textContent = msg;
+		}
+
+		root.querySelectorAll<HTMLButtonElement>('[data-act]').forEach((b) =>
+			b.addEventListener('click', () => {
+				const act = b.dataset.act!;
+				if (act === 'reset') reset();
+				else draw(actions[act]());
+			}),
+		);
+
+		reset();
+	}
+
+	document.querySelectorAll<HTMLElement>('[data-tablet]').forEach(setup);
+</script>

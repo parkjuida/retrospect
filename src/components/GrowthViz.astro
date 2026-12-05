@@ -1,0 +1,202 @@
+---
+// 키 길이(비트 수 n)에 따라 소인수분해 단계 수가 어떻게 늘어나는지 로그 축으로 비교하는 시각화.
+// √N까지 나누기(지수), GNFS(알려진 최선), 가상의 n^k 알고리즘(다항), 곱하기(n²)를 같이 그린다.
+// .mdx 노트에서 import 해서 <GrowthViz /> 로 쓴다. 공통 스타일은 src/styles/viz.css.
+import VizLegend from './VizLegend.astro';
+---
+
+<div class="viz not-content" data-growth>
+	<div class="viz-row">
+		<label class="viz-field">
+			<span>가상 알고리즘 n^k의 k</span>
+			<input type="range" data-input="k" min="2" max="100" step="1" value="100" />
+			<output data-out="k">100</output>
+		</label>
+		<label class="viz-field">
+			<span>키 길이 (비트)</span>
+			<input type="range" data-input="bits" min="256" max="4096" step="256" value="2048" />
+			<output data-out="bits">2048</output>
+		</label>
+	</div>
+
+	<svg class="viz-canvas is-static" data-plot viewBox="0 0 600 300" role="img" aria-label="키 길이에 따른 단계 수 비교 그래프"></svg>
+
+	<div class="viz-stats">
+		<div class="viz-stat"><p class="label">√N까지 나누기</p><p class="value" data-stat="exp">-</p></div>
+		<div class="viz-stat"><p class="label">n^k 알고리즘</p><p class="value" data-stat="poly">-</p></div>
+		<div class="viz-stat"><p class="label">GNFS (지금 최선)</p><p class="value" data-stat="gnfs">-</p></div>
+		<div class="viz-stat"><p class="label">n^k가 나누기를 이기는 지점</p><p class="value" data-stat="cross">-</p></div>
+	</div>
+
+	<p class="viz-status" data-status aria-live="polite"></p>
+
+	<VizLegend
+		items={[
+			{ shape: 'line', color: 'var(--rs-neutral)', label: '√N까지 나누기 2^(n/2) (지수)' },
+			{ shape: 'line', color: 'var(--rs-emphasis)', label: '가상의 n^k 알고리즘 (다항)' },
+			{ shape: 'line', color: 'var(--rs-path)', label: 'GNFS (지수와 다항 사이)' },
+			{ shape: 'line', color: 'var(--rs-result)', label: '곱하기 p × q (n²)' },
+			{ shape: 'dashed-line', color: 'var(--rs-reference)', label: '지금 깰 수 있는 대략의 한계' },
+			{ shape: 'dot', color: 'var(--rs-reference)', label: 'RSA-250 (2020년, 829비트)' },
+			{ shape: 'ring', color: 'var(--rs-emphasis)', label: 'n^k가 나누기를 이기는 지점' },
+			{ shape: 'dashed-line', color: 'var(--rs-border)', label: '고른 키 길이' },
+		]}
+	/>
+</div>
+
+<script>
+	const W = 600;
+	const H = 300;
+	const L = 58; // 그래프 왼쪽
+	const R = 584;
+	const T = 16;
+	const B = 266;
+	const MAX_BITS = 4096;
+	const MAX_LOG = 400; // y축 끝 = 10^400
+
+	const RSA250 = 829; // 2020년에 인수분해된 가장 큰 RSA 챌린지 수 (829비트)
+
+	const COLOR = {
+		exp: 'var(--rs-neutral)',
+		poly: 'var(--rs-emphasis)',
+		gnfs: 'var(--rs-path)',
+		mul: 'var(--rs-result)',
+		limit: 'var(--rs-reference)',
+		grid: 'var(--rs-border)',
+		text: 'var(--rs-text-muted)',
+	};
+
+	const f = (v: number) => v.toFixed(1);
+	const LOG2 = Math.log10(2);
+
+	// 단계 수의 log10
+	const expLog = (n: number) => (n / 2) * LOG2;
+	const polyLog = (n: number, k: number) => k * Math.log10(n);
+	const mulLog = (n: number) => 2 * Math.log10(n);
+	/** GNFS의 L[1/3, 1.923]. o(1) 항을 뺀 대략값이다. */
+	function gnfsLog(n: number) {
+		const lnN = n * Math.LN2;
+		return (1.923 * Math.cbrt(lnN) * Math.pow(Math.log(lnN), 2 / 3)) / Math.LN10;
+	}
+
+	/** n^k가 2^(n/2)보다 작아지기 시작하는 비트 수 */
+	function crossover(k: number) {
+		let n = 4;
+		while (expLog(n) <= polyLog(n, k)) n++;
+		return n;
+	}
+
+	const sx = (n: number) => L + (n / MAX_BITS) * (R - L);
+	const sy = (lg: number) => B - (lg / MAX_LOG) * (B - T); // 위로 넘치는 부분은 clipPath가 자른다
+	const SUP = '⁰¹²³⁴⁵⁶⁷⁸⁹';
+	const pow10 = (lg: number) => `10${[...String(Math.round(lg))].map((d) => SUP[Number(d)]).join('')}`;
+
+	let uid = 0;
+
+	function setup(root: HTMLElement) {
+		const svg = root.querySelector<SVGSVGElement>('[data-plot]')!;
+		const status = root.querySelector<HTMLElement>('[data-status]')!;
+		const stat = (name: string) => root.querySelector<HTMLElement>(`[data-stat="${name}"]`)!;
+		const clipId = `growth-clip-${uid++}`;
+
+		let k = 100;
+		let bits = 2048;
+
+		function curve(fn: (n: number) => number) {
+			let d = '';
+			for (let n = 8; n <= MAX_BITS; n += 16) d += `${d ? 'L' : 'M'}${f(sx(n))} ${f(sy(fn(n)))}`;
+			return d;
+		}
+
+		function draw() {
+			const text = (x: number, y: number, s: string, anchor = 'start', color = COLOR.text) =>
+				`<text x="${f(x)}" y="${f(y)}" font-size="10" text-anchor="${anchor}" style="fill:${color}">${s}</text>`;
+			const sup = (base: string, exp: number) => `${base}<tspan dy="-4" font-size="8">${exp}</tspan>`;
+
+			let o = `<defs><clipPath id="${clipId}"><rect x="${L}" y="${T}" width="${R - L}" height="${B - T}"/></clipPath></defs>`;
+
+			// 눈금
+			for (let lg = 0; lg <= MAX_LOG; lg += 100) {
+				o += `<line x1="${L}" y1="${f(sy(lg))}" x2="${R}" y2="${f(sy(lg))}" style="stroke:${COLOR.grid}" stroke-width="0.6"/>`;
+				o += `<text x="${L - 6}" y="${f(sy(lg) + 3.5)}" font-size="10" text-anchor="end" style="fill:${COLOR.text}">${sup('10', lg)}</text>`;
+			}
+			for (let n = 0; n <= MAX_BITS; n += 1024) {
+				o += `<line x1="${f(sx(n))}" y1="${B}" x2="${f(sx(n))}" y2="${B + 4}" style="stroke:${COLOR.grid}"/>`;
+				o += text(sx(n), B + 16, String(n), 'middle');
+			}
+			o += text((L + R) / 2, H - 4, '키 길이 n (비트)', 'middle');
+			o += `<text x="12" y="${f((T + B) / 2)}" font-size="10" text-anchor="middle" transform="rotate(-90 12 ${f((T + B) / 2)})" style="fill:${COLOR.text}">단계 수</text>`;
+
+			// 현실 한계: RSA-250을 GNFS로 깬 정도
+			const limit = gnfsLog(RSA250);
+			o += `<line x1="${L}" y1="${f(sy(limit))}" x2="${R}" y2="${f(sy(limit))}" style="stroke:${COLOR.limit}" stroke-width="1" stroke-dasharray="5 4"/>`;
+
+			// 고른 키 길이
+			o += `<line x1="${f(sx(bits))}" y1="${T}" x2="${f(sx(bits))}" y2="${B}" style="stroke:${COLOR.grid}" stroke-width="1.2" stroke-dasharray="3 3"/>`;
+
+			// 교차점
+			const cross = crossover(k);
+			if (cross <= MAX_BITS) {
+				o += `<circle cx="${f(sx(cross))}" cy="${f(sy(expLog(cross)))}" r="4" style="fill:none;stroke:${COLOR.poly}" stroke-width="1.5"/>`;
+			}
+
+			o += `<g clip-path="url(#${clipId})">`;
+			o += `<path d="${curve(expLog)}" fill="none" style="stroke:${COLOR.exp}" stroke-width="2.2"/>`;
+			o += `<path d="${curve((n) => polyLog(n, k))}" fill="none" style="stroke:${COLOR.poly}" stroke-width="2.2"/>`;
+			o += `<path d="${curve(gnfsLog)}" fill="none" style="stroke:${COLOR.gnfs}" stroke-width="2.2"/>`;
+			o += `<path d="${curve(mulLog)}" fill="none" style="stroke:${COLOR.mul}" stroke-width="2.2"/>`;
+			o += `</g>`;
+
+			// RSA-250 표시
+			o += `<circle cx="${f(sx(RSA250))}" cy="${f(sy(limit))}" r="3.5" style="fill:${COLOR.limit}"/>`;
+			o += text(sx(RSA250) - 6, sy(limit) - 6, 'RSA-250', 'end', COLOR.limit);
+
+			// 고른 키 길이에서 각 곡선의 점
+			for (const [fn, color] of [
+				[expLog, COLOR.exp],
+				[(n: number) => polyLog(n, k), COLOR.poly],
+				[gnfsLog, COLOR.gnfs],
+				[mulLog, COLOR.mul],
+			] as const) {
+				const lg = fn(bits);
+				if (lg <= MAX_LOG) o += `<circle cx="${f(sx(bits))}" cy="${f(sy(lg))}" r="3.5" style="fill:${color}"/>`;
+			}
+			if (expLog(bits) > MAX_LOG) o += text(sx(bits) + 4, T + 10, '나누기는 위로 벗어남', 'start', COLOR.exp);
+
+			svg.innerHTML = o;
+
+			const e = expLog(bits);
+			const p = polyLog(bits, k);
+			const g = gnfsLog(bits);
+			stat('exp').textContent = pow10(e);
+			stat('poly').textContent = pow10(p);
+			stat('gnfs').textContent = pow10(g);
+			stat('cross').textContent = `약 ${(Math.round(cross / 10) * 10).toLocaleString()}비트`;
+
+			const feasible = (lg: number) => lg <= limit;
+			let msg = '';
+			if (p > e) msg = `${bits}비트에서는 다항 시간 n^${k} 알고리즘이 오히려 나누기보다 느려. 약 ${(Math.round(cross / 10) * 10).toLocaleString()}비트를 넘어야 역전돼.`;
+			else msg = `${bits}비트에서는 n^${k} 알고리즘이 나누기보다 빨라.`;
+			if (feasible(p)) msg += ' 현실 한계 아래라서 이런 알고리즘이 나오면 정말로 깨지는 거야.';
+			else msg += ` 그래도 ${pow10(p)}단계라 현실 한계(약 ${pow10(limit)})의 ${pow10(p - limit)}배야.`;
+			if (!feasible(g)) msg += ` 지금 쓰는 GNFS는 ${pow10(g)}단계라 이 크기를 못 깨.`;
+			else msg += ` 이 크기는 지금 쓰는 GNFS로도 깰 수 있는 수준이야.`;
+			status.textContent = msg;
+		}
+
+		const bind = (name: string, set: (v: number) => void) => {
+			root.querySelector<HTMLInputElement>(`[data-input="${name}"]`)!.addEventListener('input', (ev) => {
+				const v = Number((ev.target as HTMLInputElement).value);
+				root.querySelector<HTMLOutputElement>(`[data-out="${name}"]`)!.textContent = String(v);
+				set(v);
+				draw();
+			});
+		};
+		bind('k', (v) => (k = v));
+		bind('bits', (v) => (bits = v));
+
+		draw();
+	}
+
+	document.querySelectorAll<HTMLElement>('[data-growth]').forEach(setup);
+</script>

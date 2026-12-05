@@ -1,0 +1,234 @@
+---
+// 문제 하나가 다항 시간에 풀린다고 가정하면 어떤 문제들이 따라서 풀리는지 보여주는 시각화.
+// 화살표 A → B는 "A를 B로 다항 시간에 바꿀 수 있다"는 뜻이라, B가 풀리면 B로 오는 화살표를 거꾸로 따라 A도 풀린다.
+// .mdx 노트에서 import 해서 <ComplexityViz /> 로 쓴다. 공통 스타일은 src/styles/viz.css.
+import VizLegend from './VizLegend.astro';
+---
+
+<div class="viz not-content" data-complexity>
+	<div class="viz-row">
+		<span class="viz-field">문제를 눌러서 "이게 다항 시간에 풀린다"고 가정해봐.</span>
+		<div class="viz-group">
+			<button type="button" data-act="reset">처음으로</button>
+		</div>
+	</div>
+
+	<svg class="viz-canvas" data-graph viewBox="0 0 600 300" role="group" aria-label="문제 사이의 다항 시간 변환 그래프"></svg>
+
+	<div class="viz-stats">
+		<div class="viz-stat"><p class="label">따라서 풀리는 문제 (P 밖)</p><p class="value" data-stat="solved">-</p></div>
+		<div class="viz-stat"><p class="label">RSA 해독</p><p class="value" data-stat="rsa">-</p></div>
+		<div class="viz-stat"><p class="label">P = NP</p><p class="value" data-stat="pnp">-</p></div>
+	</div>
+
+	<p class="viz-status" data-status aria-live="polite"></p>
+
+	<VizLegend
+		items={[
+			{ shape: 'square', color: 'var(--rs-emphasis)', label: '다항 시간에 풀린다고 가정한 문제' },
+			{ shape: 'square', color: 'var(--rs-result)', label: '그 덕분에 따라서 풀리는 문제' },
+			{ shape: 'line', color: 'var(--rs-path)', label: '변환 A → B: B가 풀리면 A도 풀린다' },
+			{ shape: 'dashed-line', color: 'var(--rs-reference)', label: '쿡-레빈: NP의 모든 문제 → SAT (풀리면 실선)' },
+		]}
+	/>
+</div>
+
+<script>
+	type Zone = 'p' | 'mid' | 'npc';
+	type Node = { name: string; zone: Zone; x: number; y: number };
+
+	const NODES: Node[] = [
+		{ name: '정렬', zone: 'p', x: 78, y: 95 },
+		{ name: '최단 경로', zone: 'p', x: 78, y: 160 },
+		{ name: '최대공약수', zone: 'p', x: 78, y: 225 },
+		{ name: '소인수분해', zone: 'mid', x: 228, y: 120 },
+		{ name: '이산 로그', zone: 'mid', x: 228, y: 210 },
+		{ name: 'SAT', zone: 'npc', x: 362, y: 75 },
+		{ name: '3-SAT', zone: 'npc', x: 362, y: 165 },
+		{ name: '지뢰찾기', zone: 'npc', x: 362, y: 250 },
+		{ name: '클리크', zone: 'npc', x: 460, y: 75 },
+		{ name: '그래프 3색칠', zone: 'npc', x: 460, y: 135 },
+		{ name: '부분합', zone: 'npc', x: 460, y: 195 },
+		{ name: '해밀턴 경로', zone: 'npc', x: 460, y: 250 },
+		{ name: '스도쿠', zone: 'npc', x: 553, y: 135 },
+		{ name: '외판원', zone: 'npc', x: 553, y: 250 },
+	];
+	const idx = (name: string) => NODES.findIndex((n) => n.name === name);
+
+	// 그려서 보여주는 대표적인 변환 (A → B)
+	const EDGES: [string, string][] = [
+		['SAT', '3-SAT'],
+		['3-SAT', '클리크'],
+		['3-SAT', '그래프 3색칠'],
+		['3-SAT', '부분합'],
+		['3-SAT', '해밀턴 경로'],
+		['3-SAT', '지뢰찾기'],
+		['그래프 3색칠', '스도쿠'],
+		['해밀턴 경로', '외판원'],
+	];
+	// 쿡-레빈: P 밖의 NP 문제가 SAT로 바뀌는 것 중 그림에 그리는 것
+	const COOK: string[] = ['소인수분해', '이산 로그'];
+
+	const ZONES: { zone: Zone; x: number; w: number; label: string }[] = [
+		{ zone: 'p', x: 8, w: 140, label: 'P (이미 빠르게 풂)' },
+		{ zone: 'mid', x: 156, w: 144, label: 'NP, P인지 모름' },
+		{ zone: 'npc', x: 308, w: 284, label: 'NP-완전' },
+	];
+
+	const NW = 84;
+	const NH = 26;
+	const RSA = idx('소인수분해');
+
+	const COLOR = {
+		zone: 'var(--rs-neutral-low)',
+		node: 'var(--rs-surface)',
+		nodeBorder: 'var(--rs-border)',
+		pickedFill: 'var(--rs-emphasis-low)',
+		picked: 'var(--rs-emphasis)',
+		pickedText: 'var(--rs-emphasis-high)',
+		solvedFill: 'var(--rs-result-low)',
+		solved: 'var(--rs-result)',
+		solvedText: 'var(--rs-result-high)',
+		edge: 'var(--rs-border)',
+		edgeOn: 'var(--rs-path)',
+		cook: 'var(--rs-reference)',
+		text: 'var(--rs-text)',
+		muted: 'var(--rs-text-muted)',
+	};
+
+	const f = (v: number) => v.toFixed(1);
+
+	/** 받침에 맞는 조사. withB는 받침 있을 때, noB는 없을 때. "로"는 ㄹ 받침이면 "로"를 쓴다. */
+	function josa(word: string, withB: string, noB: string) {
+		const c = word.charCodeAt(word.length - 1) - 0xac00;
+		if (c < 0 || c > 11171) return word + noB;
+		const jong = c % 28;
+		if (noB === '로' && jong === 8) return word + '로';
+		return word + (jong ? withB : noB);
+	}
+
+	/** n의 상자 테두리에서 (tx, ty) 방향으로 나가는 점 */
+	function border(n: Node, tx: number, ty: number) {
+		const dx = tx - n.x;
+		const dy = ty - n.y;
+		const s = Math.min(Math.abs(NW / 2 / (dx || 1e-9)), Math.abs(NH / 2 / (dy || 1e-9)));
+		return { x: n.x + dx * s, y: n.y + dy * s };
+	}
+
+	/** target이 풀리면 따라서 풀리는 문제: target으로 가는 길이 있는 모든 문제. NP의 모든 문제는 SAT로 간다(쿡-레빈). */
+	function solvedBy(target: number) {
+		const out = new Set<number>([target]);
+		let changed = true;
+		while (changed) {
+			changed = false;
+			const sat = idx('SAT');
+			NODES.forEach((n, i) => {
+				if (out.has(i)) return;
+				const viaEdge = EDGES.some(([a, b]) => idx(a) === i && out.has(idx(b)));
+				const viaCook = out.has(sat); // 모든 NP 문제 → SAT
+				if (viaEdge || viaCook) {
+					out.add(i);
+					changed = true;
+				}
+			});
+		}
+		return out;
+	}
+
+	let uid = 0;
+
+	function setup(root: HTMLElement) {
+		const svg = root.querySelector<SVGSVGElement>('[data-graph]')!;
+		const status = root.querySelector<HTMLElement>('[data-status]')!;
+		const stat = (name: string) => root.querySelector<HTMLElement>(`[data-stat="${name}"]`)!;
+		const id = `cx-${uid++}`;
+
+		let picked: number | null = null;
+
+		function arrow(a: Node, b: Node, color: string, marker: string, dash = '') {
+			const p = border(a, b.x, b.y);
+			const q = border(b, a.x, a.y);
+			return `<line x1="${f(p.x)}" y1="${f(p.y)}" x2="${f(q.x)}" y2="${f(q.y)}" style="stroke:${color}" stroke-width="${dash ? 1.2 : 1.6}" ${dash ? `stroke-dasharray="${dash}"` : ''} marker-end="url(#${id}-${marker})"/>`;
+		}
+
+		function draw() {
+			const solved = picked === null ? new Set<number>() : solvedBy(picked);
+			const marker = (name: string, color: string) =>
+				`<marker id="${id}-${name}" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" style="fill:${color}"/></marker>`;
+			let o = `<defs>${marker('off', COLOR.edge)}${marker('on', COLOR.edgeOn)}${marker('cook', COLOR.cook)}</defs>`;
+
+			for (const z of ZONES) {
+				o += `<rect x="${z.x}" y="30" width="${z.w}" height="258" rx="8" style="fill:${COLOR.zone}"/>`;
+				o += `<text x="${z.x + z.w / 2}" y="20" font-size="11" text-anchor="middle" style="fill:${COLOR.muted}">${z.label}</text>`;
+			}
+
+			for (const name of COOK) {
+				const on = solved.has(idx(name)) && solved.has(idx('SAT')) && picked !== idx(name);
+				o += arrow(NODES[idx(name)], NODES[idx('SAT')], COLOR.cook, 'cook', on ? '' : '4 3');
+			}
+			for (const [a, b] of EDGES) {
+				const on = solved.has(idx(a)) && solved.has(idx(b));
+				o += arrow(NODES[idx(a)], NODES[idx(b)], on ? COLOR.edgeOn : COLOR.edge, on ? 'on' : 'off');
+			}
+
+			NODES.forEach((n, i) => {
+				const isPicked = picked === i;
+				const isSolved = !isPicked && solved.has(i) && n.zone !== 'p';
+				const fill = isPicked ? COLOR.pickedFill : isSolved ? COLOR.solvedFill : COLOR.node;
+				const stroke = isPicked ? COLOR.picked : isSolved ? COLOR.solved : COLOR.nodeBorder;
+				const textColor = isPicked ? COLOR.pickedText : isSolved ? COLOR.solvedText : COLOR.text;
+				o += `<g data-node="${i}" role="button" tabindex="0" aria-pressed="${isPicked}" aria-label="${josa(n.name, '이', '가')} 다항 시간에 풀린다고 가정" style="cursor:pointer">`;
+				o += `<rect x="${f(n.x - NW / 2)}" y="${f(n.y - NH / 2)}" width="${NW}" height="${NH}" rx="5" style="fill:${fill};stroke:${stroke}" stroke-width="${isPicked || isSolved ? 1.8 : 1}"/>`;
+				o += `<text x="${n.x}" y="${f(n.y + 4)}" font-size="11" text-anchor="middle" style="fill:${textColor}">${n.name}</text>`;
+				o += `</g>`;
+			});
+
+			svg.innerHTML = o;
+
+			const hard = NODES.map((n, i) => i).filter((i) => NODES[i].zone !== 'p');
+			const count = hard.filter((i) => solved.has(i)).length;
+			const pnp = picked !== null && NODES[picked].zone === 'npc';
+			stat('solved').textContent = `${count} / ${hard.length}`;
+			stat('rsa').textContent = solved.has(RSA) ? '가능' : '그대로';
+			stat('pnp').textContent = pnp ? '성립' : '모름';
+
+			if (picked === null) {
+				status.textContent = '화살표 A → B는 A를 B로 바꿔 풀 수 있다는 뜻이야. B가 빨리 풀리면 A도 B를 거쳐 빨리 풀려.';
+			} else if (NODES[picked].zone === 'p') {
+				status.textContent = `${josa(NODES[picked].name, '은', '는')} 원래 P에 있어서 새로 풀리는 건 없어.`;
+			} else if (NODES[picked].zone === 'mid') {
+				status.textContent = `${josa(NODES[picked].name, '으로', '로')} 오는 화살표가 없어서 ${NODES[picked].name} 하나만 풀려. ${picked === RSA ? 'RSA는 깨지지만' : '그래도'} P = NP는 여전히 모르는 채야.`;
+			} else if (picked === idx('SAT')) {
+				status.textContent = '쿡-레빈 정리로 NP의 모든 문제가 SAT로 바뀌니까 전부 풀려. NP-완전 문제 하나면 P = NP야.';
+			} else {
+				status.textContent = `${josa(NODES[picked].name, '으로', '로')} 오는 화살표를 거꾸로 따라가면 SAT에 닿고, 쿡-레빈 정리로 NP의 모든 문제가 SAT로 바뀌니까 전부 풀려. NP-완전 문제 하나면 P = NP야.`;
+			}
+		}
+
+		svg.addEventListener('click', (e) => {
+			const g = (e.target as Element).closest<SVGGElement>('[data-node]');
+			if (!g) return;
+			const i = Number(g.dataset.node);
+			picked = picked === i ? null : i;
+			draw();
+		});
+		svg.addEventListener('keydown', (e) => {
+			if (e.key !== 'Enter' && e.key !== ' ') return;
+			const g = (e.target as Element).closest<SVGGElement>('[data-node]');
+			if (!g) return;
+			e.preventDefault();
+			const i = Number(g.dataset.node);
+			picked = picked === i ? null : i;
+			draw();
+			svg.querySelector<SVGGElement>(`[data-node="${i}"]`)?.focus();
+		});
+		root.querySelector<HTMLButtonElement>('[data-act="reset"]')!.addEventListener('click', () => {
+			picked = null;
+			draw();
+		});
+
+		draw();
+	}
+
+	document.querySelectorAll<HTMLElement>('[data-complexity]').forEach(setup);
+</script>
