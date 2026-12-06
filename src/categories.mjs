@@ -5,6 +5,7 @@ export const categories = [
 	{ slug: 'network', label: '네트워크' },
 	{ slug: 'os', label: '운영체제' },
 	{ slug: 'database', label: '데이터베이스' },
+	{ slug: 'streaming', label: '스트리밍 · 메시징' },
 	{ slug: 'data-structure', label: '자료구조' },
 	{ slug: 'algorithm', label: '알고리즘' },
 	{ slug: 'security', label: '보안 · 암호' },

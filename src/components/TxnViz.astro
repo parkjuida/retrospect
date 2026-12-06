@@ -1,0 +1,255 @@
+---
+// 카프카 파티션 하나에 트랜잭션 메시지와 일반 메시지를 쌓고, isolation.level에 따라 컨슈머가 무엇을 받는지 보는 시각화.
+// 커밋/중단 마커, LSO(Last Stable Offset)가 어떻게 움직이는지 직접 눌러본다.
+// .mdx 노트에서 import 해서 <TxnViz /> 로 쓴다. 공통 스타일은 src/styles/viz.css.
+import VizLegend from './VizLegend.astro';
+---
+
+<div class="viz not-content" data-txn>
+	<div class="viz-row">
+		<span class="viz-field">프로듀서 A (트랜잭션)</span>
+		<div class="viz-group">
+			<button type="button" data-act="a-send">보내기</button>
+			<button type="button" data-act="commit">커밋</button>
+			<button type="button" data-act="abort">중단 (타임아웃)</button>
+		</div>
+	</div>
+	<div class="viz-row">
+		<span class="viz-field">프로듀서 B (일반)</span>
+		<div class="viz-group">
+			<button type="button" data-act="b-send">보내기</button>
+		</div>
+	</div>
+	<div class="viz-row">
+		<span class="viz-field">컨슈머 isolation.level</span>
+		<div class="viz-group" role="group" aria-label="isolation.level">
+			<button type="button" data-iso="ru" aria-pressed="true">read_uncommitted</button>
+			<button type="button" data-iso="rc" aria-pressed="false">read_committed</button>
+		</div>
+		<div class="viz-group">
+			<button type="button" data-act="reset">처음으로</button>
+		</div>
+	</div>
+
+	<svg class="viz-canvas is-static" data-map viewBox="0 0 600 160" role="img" aria-label="파티션 로그와 컨슈머가 받는 메시지"></svg>
+
+	<div class="viz-stats">
+		<div class="viz-stat"><p class="label">로그 끝 (다음 오프셋)</p><p class="value" data-stat="end">-</p></div>
+		<div class="viz-stat"><p class="label">LSO</p><p class="value" data-stat="lso">-</p></div>
+		<div class="viz-stat"><p class="label">컨슈머가 받은 메시지</p><p class="value" data-stat="got">-</p></div>
+	</div>
+
+	<p class="viz-status" data-status aria-live="polite"></p>
+
+	<VizLegend
+		items={[
+			{ shape: 'square', color: 'var(--rs-emphasis-low)', label: '진행 중인 트랜잭션의 메시지' },
+			{ shape: 'square', color: 'var(--rs-result-low)', label: '커밋된 트랜잭션의 메시지' },
+			{ shape: 'square', color: 'var(--rs-neutral-low)', label: '중단된 트랜잭션의 메시지' },
+			{ shape: 'thin-line', color: 'var(--rs-text-muted)', label: '중단 표시' },
+			{ shape: 'square-outline', color: 'var(--rs-border)', label: '일반 메시지 (트랜잭션 아님)' },
+			{ shape: 'dashed-square', color: 'var(--rs-text-muted)', label: '마커 (C 커밋, X 중단)' },
+			{ shape: 'tick', color: 'var(--rs-emphasis)', label: 'LSO 위치' },
+			{ shape: 'square', color: 'var(--rs-path-low)', label: '컨슈머가 받은 메시지' },
+		]}
+	/>
+</div>
+
+<script>
+	type Entry = { kind: 'data' | 'marker'; tx: number | null; label: string };
+	type TxState = 'open' | 'committed' | 'aborted';
+
+	const W = 600;
+	const PAD = 8;
+	const CELL_W = 44;
+	const CELL_H = 26;
+	const GAP = 4;
+	const LINE_H = 58;
+
+	const COLOR = {
+		open: 'var(--rs-emphasis-low)',
+		openText: 'var(--rs-emphasis-high)',
+		lso: 'var(--rs-emphasis)',
+		committed: 'var(--rs-result-low)',
+		committedText: 'var(--rs-result-high)',
+		aborted: 'var(--rs-neutral-low)',
+		got: 'var(--rs-path-low)',
+		gotText: 'var(--rs-path-high)',
+		border: 'var(--rs-border)',
+		surface: 'var(--rs-surface)',
+		text: 'var(--rs-text)',
+		muted: 'var(--rs-text-muted)',
+	};
+
+	const f = (v: number) => v.toFixed(1);
+
+	function setup(root: HTMLElement) {
+		const svg = root.querySelector<SVGSVGElement>('[data-map]')!;
+		const status = root.querySelector<HTMLElement>('[data-status]')!;
+		const stat = (name: string) => root.querySelector<HTMLElement>(`[data-stat="${name}"]`)!;
+
+		let log: Entry[] = [];
+		let tx: Record<number, TxState> = {};
+		let open: number | null = null;
+		let nTx = 0;
+		let nA = 0;
+		let nB = 0;
+		let iso: 'ru' | 'rc' = 'ru';
+
+		/** 아직 끝나지 않은 트랜잭션 중 가장 앞선 메시지의 오프셋. 없으면 로그 끝. */
+		function lso() {
+			const i = log.findIndex((e) => e.tx !== null && tx[e.tx] === 'open');
+			return i === -1 ? log.length : i;
+		}
+
+		function visible() {
+			const stable = lso();
+			return log
+				.map((e, i) => ({ e, i }))
+				.filter(({ e, i }) => {
+					if (e.kind !== 'data') return false;
+					if (iso === 'ru') return true;
+					if (i >= stable) return false;
+					return e.tx === null || tx[e.tx] === 'committed';
+				});
+		}
+
+		function aSend(): string {
+			if (open === null) {
+				nTx++;
+				open = nTx;
+				tx[open] = 'open';
+			}
+			nA++;
+			log.push({ kind: 'data', tx: open, label: `A${nA}` });
+			return `A${nA}은 트랜잭션 T${open} 안에서 보냈고, 이미 로그에 쌓였어. 아직 커밋 전이라 read_committed 컨슈머의 LSO는 이 트랜잭션의 시작 위치에 멈춰 있어.`;
+		}
+
+		function bSend(): string {
+			nB++;
+			log.push({ kind: 'data', tx: null, label: `B${nB}` });
+			const blocked = log.length - 1 >= lso();
+			return blocked
+				? `B${nB}은 트랜잭션 메시지가 아닌데도, 앞에 열린 트랜잭션이 있어서 read_committed 컨슈머는 아직 못 받아. LSO가 막혀 있어서야.`
+				: `B${nB}은 트랜잭션 메시지가 아니고, 열린 트랜잭션도 없어서 두 설정 모두 바로 받아.`;
+		}
+
+		function end(kind: 'C' | 'X'): string {
+			if (open === null) return '열린 트랜잭션이 없어. A로 먼저 보내봐.';
+			const t = open;
+			tx[t] = kind === 'C' ? 'committed' : 'aborted';
+			log.push({ kind: 'marker', tx: t, label: kind });
+			open = null;
+			return kind === 'C'
+				? `T${t}의 커밋 마커를 찍었어. LSO가 풀리면서 read_committed 컨슈머도 그동안 쌓인 메시지를 한꺼번에 받아.`
+				: `T${t}의 중단 마커를 찍었어. 프로듀서가 transaction.timeout.ms 안에 커밋하지 않았을 때 코디네이터가 하는 일도 이거야. 메시지는 로그에 남지만 read_committed 컨슈머는 건너뛰고, read_uncommitted 컨슈머는 이미 받아버렸어.`;
+		}
+
+		function reset() {
+			log = [];
+			tx = {};
+			open = null;
+			nTx = nA = nB = 0;
+			aSend();
+			aSend();
+			bSend();
+			end('C');
+			draw('A가 트랜잭션 T1로 2개를 보내고 커밋했고, 그 사이에 B가 일반 메시지를 1개 보냈어. 오프셋 3은 커밋 마커가 차지했어.');
+		}
+
+		function cellStyle(e: Entry) {
+			if (e.kind === 'marker') return { fill: 'none', stroke: COLOR.muted, dash: true, text: COLOR.muted };
+			if (e.tx === null) return { fill: COLOR.surface, stroke: COLOR.border, dash: false, text: COLOR.text };
+			const s = tx[e.tx];
+			if (s === 'open') return { fill: COLOR.open, stroke: COLOR.lso, dash: false, text: COLOR.openText };
+			if (s === 'committed') return { fill: COLOR.committed, stroke: 'none', dash: false, text: COLOR.committedText };
+			return { fill: COLOR.aborted, stroke: 'none', dash: false, text: COLOR.muted };
+		}
+
+		function draw(msg: string) {
+			const text = (x: number, y: number, s: string, opts: { anchor?: string; color?: string; size?: number } = {}) =>
+				`<text x="${f(x)}" y="${f(y)}" font-size="${opts.size ?? 10}" text-anchor="${opts.anchor ?? 'start'}" style="fill:${opts.color ?? COLOR.text}">${s}</text>`;
+
+			const perLine = Math.floor((W - 2 * PAD + GAP) / (CELL_W + GAP));
+			const stable = lso();
+			const cells = log.length + 1; // 끝 자리 하나 더
+			const lines = Math.ceil(cells / perLine);
+			let o = text(PAD, PAD + 10, '파티션 로그', { color: COLOR.muted });
+
+			for (let i = 0; i < cells; i++) {
+				const x = PAD + (i % perLine) * (CELL_W + GAP);
+				const y = PAD + 28 + Math.floor(i / perLine) * LINE_H;
+				o += text(x + CELL_W / 2, y - 4, String(i), { anchor: 'middle', color: COLOR.muted, size: 9 });
+				if (i < log.length) {
+					const e = log[i];
+					const s = cellStyle(e);
+					o += `<rect x="${f(x)}" y="${f(y)}" width="${CELL_W}" height="${CELL_H}" rx="4" style="fill:${s.fill};stroke:${s.stroke}" ${s.dash ? 'stroke-dasharray="3 2.5"' : ''}/>`;
+					const label = e.kind === 'data' && e.tx !== null ? `${e.label}·T${e.tx}` : e.label;
+					o += text(x + CELL_W / 2, y + 17, label, { anchor: 'middle', color: s.text });
+					if (e.kind === 'data' && e.tx !== null && tx[e.tx] === 'aborted')
+						o += `<line x1="${f(x + 5)}" y1="${f(y + CELL_H / 2)}" x2="${f(x + CELL_W - 5)}" y2="${f(y + CELL_H / 2)}" style="stroke:${COLOR.muted}" stroke-width="1.2"/>`;
+				} else {
+					o += `<rect x="${f(x)}" y="${f(y)}" width="${CELL_W}" height="${CELL_H}" rx="4" style="fill:none;stroke:${COLOR.border}" stroke-dasharray="1.5 2"/>`;
+					o += text(x + CELL_W / 2, y + 17, '…', { anchor: 'middle', color: COLOR.muted });
+				}
+				if (i === stable) {
+					o += `<rect x="${f(x + CELL_W / 2 - 3)}" y="${f(y + CELL_H + 3)}" width="6" height="10" rx="1" style="fill:${COLOR.lso}"/>`;
+					o += text(x + CELL_W / 2 + 6, y + CELL_H + 12, 'LSO', { color: COLOR.lso, size: 9 });
+				}
+			}
+
+			const vis = visible();
+			let y = PAD + 28 + lines * LINE_H;
+			o += text(PAD, y, `컨슈머가 받는 것 (${iso === 'ru' ? 'read_uncommitted' : 'read_committed'})`, { color: COLOR.muted });
+			y += 8;
+			if (!vis.length) o += text(PAD, y + 17, '없음', { color: COLOR.muted });
+			vis.forEach(({ e }, j) => {
+				const x = PAD + (j % perLine) * (CELL_W + GAP);
+				const yy = y + Math.floor(j / perLine) * (CELL_H + GAP);
+				o += `<rect x="${f(x)}" y="${f(yy)}" width="${CELL_W}" height="${CELL_H}" rx="4" style="fill:${COLOR.got}"/>`;
+				o += text(x + CELL_W / 2, yy + 17, e.label, { anchor: 'middle', color: COLOR.gotText });
+			});
+			const gotLines = Math.max(1, Math.ceil(vis.length / perLine));
+			const h = y + gotLines * (CELL_H + GAP) + PAD;
+
+			svg.setAttribute('viewBox', `0 0 ${W} ${f(h)}`);
+			svg.innerHTML = o;
+
+			stat('end').textContent = String(log.length);
+			stat('lso').textContent = String(stable);
+			stat('got').textContent = `${vis.length}개`;
+			root.querySelectorAll<HTMLButtonElement>('[data-iso]').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.iso === iso)));
+			status.textContent = msg;
+		}
+
+		const actions: Record<string, () => string> = {
+			'a-send': aSend,
+			'b-send': bSend,
+			commit: () => end('C'),
+			abort: () => end('X'),
+		};
+
+		root.querySelectorAll<HTMLButtonElement>('[data-act]').forEach((b) =>
+			b.addEventListener('click', () => {
+				const act = b.dataset.act!;
+				if (act === 'reset') reset();
+				else draw(actions[act]());
+			}),
+		);
+
+		root.querySelectorAll<HTMLButtonElement>('[data-iso]').forEach((b) =>
+			b.addEventListener('click', () => {
+				iso = b.dataset.iso as 'ru' | 'rc';
+				draw(
+					iso === 'ru'
+						? 'read_uncommitted: 로그에 쌓인 메시지는 진행 중이든 중단됐든 다 받아. 마커만 안 보여.'
+						: 'read_committed: LSO 앞까지만 받고, 중단된 트랜잭션의 메시지는 건너뛰어.',
+				);
+			}),
+		);
+
+		reset();
+	}
+
+	document.querySelectorAll<HTMLElement>('[data-txn]').forEach(setup);
+</script>

@@ -1,0 +1,263 @@
+---
+// Kafka Streams 앱이 사용자별 클릭 수를 세면서 로컬 상태 저장소와 changelog 토픽을 쓰고,
+// 인스턴스가 죽으면 다른 인스턴스가 changelog를 다시 읽어 상태를 복구하는 과정을 보는 시각화.
+// .mdx 노트에서 import 해서 <StreamsStateViz /> 로 쓴다. 공통 스타일은 src/styles/viz.css.
+import VizLegend from './VizLegend.astro';
+---
+
+<div class="viz not-content" data-streams>
+	<div class="viz-row">
+		<span class="viz-field">클릭 이벤트</span>
+		<div class="viz-group">
+			<button type="button" data-user="u1">u1 클릭</button>
+			<button type="button" data-user="u2">u2 클릭</button>
+			<button type="button" data-user="u3">u3 클릭</button>
+			<button type="button" data-user="u4">u4 클릭</button>
+		</div>
+	</div>
+	<div class="viz-row">
+		<span class="viz-field">운영</span>
+		<div class="viz-group">
+			<button type="button" data-act="kill">인스턴스 B 죽이기</button>
+			<button type="button" data-act="compact">changelog 압축</button>
+		</div>
+		<div class="viz-group">
+			<button type="button" data-act="reset">처음으로</button>
+		</div>
+	</div>
+
+	<svg class="viz-canvas is-static" data-map viewBox="0 0 600 320" role="img" aria-label="인스턴스별 태스크와 상태 저장소, 입력, changelog, 출력 토픽"></svg>
+
+	<div class="viz-stats">
+		<div class="viz-stat"><p class="label">입력 메시지</p><p class="value" data-stat="in">-</p></div>
+		<div class="viz-stat"><p class="label">changelog 레코드</p><p class="value" data-stat="cl">-</p></div>
+		<div class="viz-stat"><p class="label">마지막 복구에 읽은 수</p><p class="value" data-stat="restore">-</p></div>
+	</div>
+
+	<p class="viz-status" data-status aria-live="polite"></p>
+
+	<VizLegend
+		items={[
+			{ shape: 'square', color: 'var(--rs-result-low)', label: '상태 저장소의 현재 값' },
+			{ shape: 'square', color: 'var(--rs-neutral-low)', label: '토픽에 쌓인 레코드' },
+			{ shape: 'square-outline', color: 'var(--rs-emphasis)', label: '방금 쓴 레코드' },
+			{ shape: 'dashed-square', color: 'var(--rs-text-muted)', label: '죽은 인스턴스' },
+		]}
+	/>
+</div>
+
+<script>
+	type Task = 0 | 1;
+
+	const PARTITION: Record<string, Task> = { u1: 0, u2: 1, u3: 0, u4: 1 };
+
+	const W = 600;
+	const PAD = 8;
+	const CARD_W = (W - 2 * PAD - 12) / 2;
+	const CHIP_H = 18;
+	const CHIP_GAP = 4;
+	const LABEL_W = 132;
+
+	const COLOR = {
+		store: 'var(--rs-result-low)',
+		storeText: 'var(--rs-result-high)',
+		record: 'var(--rs-neutral-low)',
+		fresh: 'var(--rs-emphasis)',
+		border: 'var(--rs-border)',
+		surface: 'var(--rs-surface)',
+		text: 'var(--rs-text)',
+		muted: 'var(--rs-text-muted)',
+	};
+
+	const f = (v: number) => v.toFixed(1);
+	const chipW = (s: string) => 10 + s.length * 6.2;
+
+	function setup(root: HTMLElement) {
+		const svg = root.querySelector<SVGSVGElement>('[data-map]')!;
+		const status = root.querySelector<HTMLElement>('[data-status]')!;
+		const killBtn = root.querySelector<HTMLButtonElement>('[data-act="kill"]')!;
+		const stat = (name: string) => root.querySelector<HTMLElement>(`[data-stat="${name}"]`)!;
+
+		let input: string[][] = [[], []];
+		let changelog: string[][] = [[], []];
+		let output: string[] = [];
+		let store: Record<number, Record<string, number>> = { 0: {}, 1: {} };
+		let owner: Record<number, 'A' | 'B'> = { 0: 'A', 1: 'B' };
+		let bAlive = true;
+		let restored: number | null = null;
+		let fresh: string | null = null;
+
+		function click(u: string): string {
+			const p = PARTITION[u];
+			input[p].push(u);
+			const st = store[p];
+			st[u] = (st[u] ?? 0) + 1;
+			const rec = `${u}=${st[u]}`;
+			changelog[p].push(rec);
+			output.push(rec);
+			fresh = rec;
+			return `${u}는 파티션 ${p}로 들어가서 인스턴스 ${owner[p]}의 태스크 ${p}가 처리했어. 로컬 저장소 값을 ${st[u]}로 올리고, 같은 값을 changelog와 출력 토픽에 썼어.`;
+		}
+
+		/** changelog를 처음부터 다시 읽어 저장소를 만든다. 읽은 레코드 수를 돌려준다. */
+		function restore(t: Task) {
+			const st: Record<string, number> = {};
+			for (const r of changelog[t]) {
+				const [k, v] = r.split('=');
+				st[k] = Number(v);
+			}
+			store[t] = st;
+			return changelog[t].length;
+		}
+
+		function toggle(): string {
+			fresh = null;
+			if (bAlive) {
+				bAlive = false;
+				owner[1] = 'A';
+				restored = restore(1);
+				return `B가 죽어서 태스크 1이 A로 옮겨갔어. A에는 태스크 1의 저장소가 없으니 changelog 파티션 1에서 ${restored}개를 읽어 다시 만들었어. 값이 그대로인지 봐.`;
+			}
+			bAlive = true;
+			owner[1] = 'B';
+			restored = restore(1);
+			return `B가 돌아와서 태스크 1을 다시 가져갔어. B의 로컬 저장소는 비어 있다고 보고 changelog에서 ${restored}개를 읽어 복구했어.`;
+		}
+
+		function compact(): string {
+			fresh = null;
+			const before = changelog[0].length + changelog[1].length;
+			changelog = changelog.map((part) => {
+				const latest = new Map<string, string>();
+				for (const r of part) {
+					const k = r.split('=')[0];
+					latest.delete(k);
+					latest.set(k, r);
+				}
+				return [...latest.values()];
+			});
+			const after = changelog[0].length + changelog[1].length;
+			return `압축으로 키마다 최신 값만 남겼어. changelog 레코드가 ${before}개에서 ${after}개로 줄었어. 이제 B를 죽였다 살려보면 복구할 때 읽는 수가 줄어든 게 보여.`;
+		}
+
+		function reset() {
+			input = [[], []];
+			changelog = [[], []];
+			output = [];
+			store = { 0: {}, 1: {} };
+			owner = { 0: 'A', 1: 'B' };
+			bAlive = true;
+			restored = null;
+			['u1', 'u2', 'u1', 'u3', 'u2', 'u1'].forEach(click);
+			fresh = null;
+			draw('u1, u3는 파티션 0이라 태스크 0(인스턴스 A)이, u2, u4는 파티션 1이라 태스크 1(인스턴스 B)이 세고 있어.');
+		}
+
+		function draw(msg: string) {
+			const text = (x: number, y: number, s: string, opts: { anchor?: string; color?: string; size?: number; weight?: number } = {}) =>
+				`<text x="${f(x)}" y="${f(y)}" font-size="${opts.size ?? 10}" text-anchor="${opts.anchor ?? 'start'}" ${opts.weight ? `font-weight="${opts.weight}"` : ''} style="fill:${opts.color ?? COLOR.text}">${s}</text>`;
+
+			/** x0부터 maxW 폭 안에 칩을 줄바꿈하며 그린다. 마지막 y를 돌려준다. */
+			function chips(items: string[], x0: number, y0: number, maxW: number, kind: 'store' | 'record', out: string[]) {
+				let x = x0;
+				let y = y0;
+				if (!items.length) {
+					out.push(text(x0, y0 + 13, '비어 있음', { color: COLOR.muted, size: 9 }));
+					return y0 + CHIP_H;
+				}
+				for (const s of items) {
+					const w = chipW(s);
+					if (x + w > x0 + maxW) {
+						x = x0;
+						y += CHIP_H + CHIP_GAP;
+					}
+					const fill = kind === 'store' ? COLOR.store : COLOR.record;
+					const color = kind === 'store' ? COLOR.storeText : COLOR.text;
+					const isFresh = kind === 'record' && s === fresh;
+					out.push(
+						`<rect x="${f(x)}" y="${f(y)}" width="${f(w)}" height="${CHIP_H}" rx="3" style="fill:${fill}${isFresh ? `;stroke:${COLOR.fresh}` : ''}" ${isFresh ? 'stroke-width="1.6"' : ''}/>`,
+					);
+					out.push(text(x + w / 2, y + 12.5, s, { anchor: 'middle', color }));
+					x += w + CHIP_GAP;
+				}
+				return y + CHIP_H;
+			}
+
+			const o: string[] = [];
+
+			// 인스턴스 카드
+			const cardTop = PAD;
+			const inner: string[][] = [[], []];
+			const cardBottom = [0, 0];
+			(['A', 'B'] as const).forEach((name, idx) => {
+				const x = PAD + idx * (CARD_W + 12);
+				const dead = name === 'B' && !bAlive;
+				let y = cardTop + 18;
+				inner[idx].push(text(x + 10, y, `인스턴스 ${name}${dead ? ' (죽음)' : ''}`, { weight: 600, color: dead ? COLOR.muted : COLOR.text }));
+				y += 10;
+				const tasks = dead ? [] : ([0, 1] as Task[]).filter((t) => owner[t] === name);
+				if (!tasks.length) {
+					inner[idx].push(text(x + 10, y + 14, '맡은 태스크 없음', { color: COLOR.muted, size: 9 }));
+					y += 22;
+				}
+				for (const t of tasks) {
+					inner[idx].push(text(x + 10, y + 12, `태스크 ${t} (파티션 ${t}) 저장소`, { color: COLOR.muted, size: 9 }));
+					const st = store[t];
+					const items = Object.keys(st)
+						.sort()
+						.map((k) => `${k}: ${st[k]}`);
+					y = chips(items, x + 10, y + 18, CARD_W - 20, 'store', inner[idx]) + 8;
+				}
+				cardBottom[idx] = y + 4;
+			});
+			const cardH = Math.max(...cardBottom) - cardTop;
+			(['A', 'B'] as const).forEach((name, idx) => {
+				const x = PAD + idx * (CARD_W + 12);
+				const dead = name === 'B' && !bAlive;
+				o.push(
+					`<rect x="${f(x)}" y="${cardTop}" width="${f(CARD_W)}" height="${f(cardH)}" rx="6" style="fill:${COLOR.surface};stroke:${dead ? COLOR.muted : COLOR.border}" ${dead ? 'stroke-dasharray="4 3"' : ''}/>`,
+				);
+				o.push(...inner[idx]);
+			});
+
+			// 토픽들
+			let y = cardTop + cardH + 18;
+			const rows: [string, string[]][] = [
+				['clicks p0', input[0]],
+				['clicks p1', input[1]],
+				['…-changelog p0', changelog[0]],
+				['…-changelog p1', changelog[1]],
+				['click-counts (출력)', output],
+			];
+			rows.forEach(([label, items], i) => {
+				if (i === 2 || i === 4) y += 6;
+				o.push(text(PAD, y + 13, label, { color: COLOR.muted, size: 9 }));
+				y = chips(items, PAD + LABEL_W, y, W - 2 * PAD - LABEL_W, 'record', o) + CHIP_GAP + 2;
+			});
+
+			svg.setAttribute('viewBox', `0 0 ${W} ${f(y + PAD)}`);
+			svg.innerHTML = o.join('');
+
+			stat('in').textContent = String(input[0].length + input[1].length);
+			stat('cl').textContent = String(changelog[0].length + changelog[1].length);
+			stat('restore').textContent = restored === null ? '-' : `${restored}개`;
+			killBtn.textContent = bAlive ? '인스턴스 B 죽이기' : '인스턴스 B 살리기';
+			status.textContent = msg;
+		}
+
+		root.querySelectorAll<HTMLButtonElement>('[data-user]').forEach((b) => b.addEventListener('click', () => draw(click(b.dataset.user!))));
+
+		root.querySelectorAll<HTMLButtonElement>('[data-act]').forEach((b) =>
+			b.addEventListener('click', () => {
+				const act = b.dataset.act!;
+				if (act === 'reset') reset();
+				else if (act === 'kill') draw(toggle());
+				else draw(compact());
+			}),
+		);
+
+		reset();
+	}
+
+	document.querySelectorAll<HTMLElement>('[data-streams]').forEach(setup);
+</script>
